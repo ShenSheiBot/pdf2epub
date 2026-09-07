@@ -674,6 +674,7 @@ def translate_novel_command(args):
             glossary_prompt = glossary_manager.recall(source_text)
 
             # Translate first (if this fails, glossary is untouched)
+            translator.invalidate_translation_validation(spine_idx)
             translated, exhausted = translator._run_translation(target_unit, source_text, glossary_prompt)
             if exhausted:
                 logger.warning(f"  Chapter {chapter_id} exhausted retries (hallucinated)")
@@ -695,6 +696,8 @@ def translate_novel_command(args):
             # Write output
             existing.parent.mkdir(parents=True, exist_ok=True)
             existing.write_text(translated, encoding="utf-8")
+            if not exhausted:
+                translator.mark_translation_validated(spine_idx)
             logger.info(f"Wrote retranslated chapter to {existing.name}")
 
             tl_lines = len([l for l in translated.splitlines() if l.strip()])

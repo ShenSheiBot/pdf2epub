@@ -13,7 +13,7 @@ Threshold: 0.75 (experimentally determined)
 
 import logging
 import numpy as np
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -136,3 +136,107 @@ def find_position_embedding(
     )
 
     return best_idx
+
+
+def repair_split_lines_embedding(
+    source_lines: List[str],
+    translated_lines: List[str],
+    llm_client,
+    embedding_provider: str,
+    embedding_model: str = "gemini-embedding-001",
+    confidence_threshold: float = HALLUCINATION_THRESHOLD,
+    max_excess_lines: int = 4,
+) -> Optional[List[str]]:
+    """Merge accidental target-side line splits without deleting any text.
+
+    Returns exactly one translated line per source line, or ``None`` when the
+    extra lines cannot be explained by confident monotone adjacent merges.
+    """
+    excess = len(translated_lines) - len(source_lines)
+    if excess <= 0 or excess > max_excess_lines:
+        return None
+
+    try:
+        source_embeddings = llm_client.embed_texts(
+            source_lines,
+            provider=embedding_provider,
+            model=embedding_model,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Embedding line-split repair unavailable (%s)",
+            type(exc).__name__,
+        )
+        return None
+    if not source_embeddings:
+        return None
+
+    max_group_size = excess + 1
+    segments = []
+    segment_keys = []
+    for start in range(len(translated_lines)):
+        for size in range(1, max_group_size + 1):
+            if start + size > len(translated_lines):
+                break
+            segment_keys.append((start, size))
+            segments.append(" ".join(translated_lines[start:start + size]))
+
+    try:
+        segment_embeddings = llm_client.embed_texts(
+            segments,
+            provider=embedding_provider,
+            model=embedding_model,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Embedding line-split repair unavailable (%s)",
+            type(exc).__name__,
+        )
+        return None
+    if not segment_embeddings or len(segment_embeddings) != len(segment_keys):
+        return None
+    embeddings_by_segment = dict(zip(segment_keys, segment_embeddings))
+
+    # (source_count, target_count) -> (score, [(start, size, similarity), ...])
+    states: Dict[Tuple[int, int], Tuple[float, list]] = {(0, 0): (0.0, [])}
+    for source_index in range(len(source_lines)):
+        next_states = {}
+        for (used_source, used_target), (score, groups) in states.items():
+            if used_source != source_index:
+                continue
+            remaining_source = len(source_lines) - source_index - 1
+            for size in range(1, max_group_size + 1):
+                next_target = used_target + size
+                if next_target > len(translated_lines):
+                    break
+                if len(translated_lines) - next_target < remaining_source:
+                    continue
+                if len(translated_lines) - next_target > remaining_source * max_group_size:
+                    continue
+                similarity = cosine_similarity(
+                    source_embeddings[source_index],
+                    embeddings_by_segment[(used_target, size)],
+                )
+                key = (source_index + 1, next_target)
+                candidate = (
+                    score + similarity,
+                    groups + [(used_target, size, similarity)],
+                )
+                if key not in next_states or candidate[0] > next_states[key][0]:
+                    next_states[key] = candidate
+        states = next_states
+
+    result = states.get((len(source_lines), len(translated_lines)))
+    if result is None:
+        return None
+    _, groups = result
+    merged_groups = [group for group in groups if group[1] > 1]
+    if len(merged_groups) > excess:
+        return None
+    if any(group[2] < confidence_threshold for group in merged_groups):
+        return None
+
+    return [
+        "".join(translated_lines[start:start + size])
+        for start, size, _ in groups
+    ]

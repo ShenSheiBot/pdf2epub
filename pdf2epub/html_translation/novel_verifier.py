@@ -12,7 +12,7 @@ Falls back to haiku LLM classification if embedding API is unavailable.
 import logging
 from typing import List, Optional, Tuple
 
-from .embedding_utils import check_alignment_embedding
+from .embedding_utils import check_alignment_embedding, repair_split_lines_embedding
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +310,23 @@ def verify_translation(
             return "\n".join(tl_lines), "continue"
         else:
             # Too many lines — likely bilingual output or duplication
+            excess = n - len(src_lines)
+            if embedding_provider and 0 < excess <= 4:
+                repaired = repair_split_lines_embedding(
+                    src_lines,
+                    tl_lines,
+                    llm_client,
+                    embedding_provider=embedding_provider,
+                    embedding_model=embedding_model,
+                    confidence_threshold=hallucination_threshold,
+                )
+                if repaired is not None:
+                    logger.info(
+                        f"  Verifier: repaired {excess} accidental line split(s) "
+                        f"({n} → {len(repaired)} lines)"
+                    )
+                    return "\n".join(repaired), "complete"
+
             if n >= len(src_lines) * 1.8 and strip_model_configs:
                 # Bilingual output: use cheap model to strip source lines
                 logger.info(f"  Verifier: bilingual detected ({n} vs {len(src_lines)} lines, ratio={n/len(src_lines):.1f}x), stripping")

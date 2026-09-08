@@ -43,7 +43,7 @@ credentials:
 
     # poe:
     #   type: openai
-    #   api_key: "your-poe-api-key"
+    #   api_key_env: POE_API_KEY
     #   base_url: "https://api.poe.com/v1"
 
     # Azure (for OCR) - Optional
@@ -110,6 +110,8 @@ translation:
   entity_extraction_model: gemini-2.5-flash
 
   # Models to use for translation (tried in order)
+  # For translate-novel, each model advances through fixed zero-, one-, and
+  # two-example recovery stages before the next model is tried.
   models:
     - provider: gemini
       model: gemini-2.5-pro

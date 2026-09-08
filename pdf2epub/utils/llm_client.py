@@ -3,6 +3,7 @@ Unified LLM client interface for model-agnostic API calls.
 Handles provider-specific logic and retry strategies internally.
 """
 
+import os
 from typing import Union, List, Dict, Optional, Any, Callable, Tuple
 from loguru import logger
 from tenacity import stop_after_attempt, wait_random_exponential
@@ -145,6 +146,9 @@ class LLMClient:
         """
         provider_type = provider_config.get("type", self._infer_provider_type(provider_name))
         api_key = provider_config.get("api_key")
+        api_key_env = provider_config.get("api_key_env")
+        if not api_key and api_key_env:
+            api_key = os.environ.get(api_key_env)
         base_url = provider_config.get("base_url")
         vertexai = provider_config.get("vertexai", False)
         project = provider_config.get("project")

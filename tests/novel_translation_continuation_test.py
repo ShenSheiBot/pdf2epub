@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +22,9 @@ def test_truncated_novel_translation_continues_same_conversation(monkeypatch):
     model_outputs = iter(["译文一\n译文二", "译文三\n译文四"])
     requests = []
 
-    def fake_stream(*, messages, system_text, max_output_tokens, operation_name):
+    def fake_stream(
+        *, messages, system_text, max_output_tokens, operation_name, model_config
+    ):
         requests.append(messages.copy())
         return next(model_outputs)
 
@@ -71,6 +74,138 @@ def test_truncated_novel_translation_continues_same_conversation(monkeypatch):
     assert requests[1][1]["content"] == "译文一\n译文二"
 
 
+def test_verifier_removed_suffix_is_not_kept_in_continuation_history(monkeypatch):
+    translator = object.__new__(NovelTranslator)
+    translator._embedding_provider = None
+    translator._embedding_model = "unused"
+    translator._hallucination_threshold = 0.75
+    translator._strip_model_configs = None
+    translator._get_model_configs = lambda: [
+        {"provider": "anthropic", "model": "test-model"}
+    ]
+    translator._get_llm_client = lambda: object()
+
+    requests = []
+    outputs = iter(["有效译文\n我无法翻译该内容", "第二行译文"])
+
+    def fake_stream(**kwargs):
+        requests.append([message.copy() for message in kwargs["messages"]])
+        return next(outputs)
+
+    translator._stream_with_token_cutoff = fake_stream
+    verdicts = iter([
+        ("有效译文", "continue"),
+        ("有效译文\n第二行译文", "complete"),
+    ])
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier.verify_translation",
+        lambda **kwargs: next(verdicts),
+    )
+
+    translated, exhausted = translator._run_translation(
+        SimpleNamespace(file_name="chapter.txt"),
+        "第一行原文\n第二行原文",
+        "",
+    )
+
+    assert exhausted is False
+    assert translated == "有效译文\n第二行译文"
+    assert [message["role"] for message in requests[1]] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert requests[1][1]["content"] == "有效译文"
+    assert "无法翻译" not in str(requests[1])
+
+
+def test_single_line_unrelated_output_is_retried_instead_of_continued(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier.remove_preamble",
+        lambda source, translated, client, models: translated,
+    )
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier._check_alignment",
+        lambda *args, **kwargs: "D",
+    )
+
+    fixed, action = verify_translation(
+        source_text="原文一\n原文二",
+        translated_text="我无法翻译该内容",
+        llm_client=object(),
+        model_configs=[],
+        embedding_provider="local",
+    )
+
+    assert fixed is None
+    assert action == "retry"
+
+
+def test_short_fully_unrelated_output_keeps_no_false_first_line(monkeypatch):
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier.remove_preamble",
+        lambda source, translated, client, models: translated,
+    )
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier._check_alignment",
+        lambda *args, **kwargs: "D",
+    )
+
+    fixed, action = verify_translation(
+        source_text="原文一\n原文二\n原文三\n原文四",
+        translated_text="拒绝说明一\n拒绝说明二",
+        llm_client=object(),
+        model_configs=[],
+        embedding_provider="local",
+    )
+
+    assert fixed is None
+    assert action == "retry"
+
+
+def test_resume_rejects_invalid_short_prefix_before_model_request(monkeypatch):
+    translator = object.__new__(NovelTranslator)
+    translator._embedding_provider = None
+    translator._embedding_model = "unused"
+    translator._hallucination_threshold = 0.75
+    translator._strip_model_configs = None
+    translator._get_model_configs = lambda: [
+        {"provider": "anthropic", "model": "test-model"}
+    ]
+    translator._get_llm_client = lambda: object()
+
+    requests = []
+
+    def fake_stream(**kwargs):
+        requests.append([message.copy() for message in kwargs["messages"]])
+        return "清洁译文一\n清洁译文二"
+
+    translator._stream_with_token_cutoff = fake_stream
+    verdicts = iter([
+        (None, "retry"),
+        ("清洁译文一\n清洁译文二", "complete"),
+    ])
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier.verify_translation",
+        lambda **kwargs: next(verdicts),
+    )
+
+    translated, exhausted = translator._run_translation(
+        SimpleNamespace(file_name="chapter.txt"),
+        "原文一\n原文二",
+        "",
+        existing_translation="我已多次明确答复",
+    )
+
+    assert exhausted is False
+    assert translated == "清洁译文一\n清洁译文二"
+    assert len(requests) == 1
+    assert [message["role"] for message in requests[0]] == ["user"]
+    assert "我已多次明确答复" not in str(requests[0])
+
+
 def test_greedy_retry_uses_validated_translation_as_conversation_example(monkeypatch):
     translator = object.__new__(NovelTranslator)
     translator._embedding_provider = None
@@ -84,7 +219,9 @@ def test_greedy_retry_uses_validated_translation_as_conversation_example(monkeyp
 
     requests = []
 
-    def fake_stream(*, messages, system_text, max_output_tokens, operation_name):
+    def fake_stream(
+        *, messages, system_text, max_output_tokens, operation_name, model_config
+    ):
         requests.append([message.copy() for message in messages])
         return "目标译文一\n目标译文二"
 
@@ -99,7 +236,6 @@ def test_greedy_retry_uses_validated_translation_as_conversation_example(monkeyp
         "目标原文一\n目标原文二",
         "",
         exemplar=("示例原文一\n示例原文二", "示例译文一\n示例译文二"),
-        max_attempts=1,
     )
 
     assert translated == "目标译文一\n目标译文二"
@@ -143,7 +279,6 @@ def test_greedy_retry_can_stack_two_validated_translation_examples(monkeypatch):
             ("示例甲原文", "示例甲译文"),
             ("示例乙原文", "示例乙译文"),
         ],
-        max_attempts=1,
     )
 
     assert translated == "目标译文"
@@ -162,6 +297,61 @@ def test_greedy_retry_can_stack_two_validated_translation_examples(monkeypatch):
     assert requests[0][4]["content"] == "请翻译：\n目标原文"
 
 
+def test_explicit_body_fallback_uses_only_selected_model_with_two_examples(
+    monkeypatch,
+):
+    translator = object.__new__(NovelTranslator)
+    translator._embedding_provider = None
+    translator._embedding_model = "unused"
+    translator._hallucination_threshold = 0.75
+    translator._strip_model_configs = None
+    translator._get_model_configs = lambda: [
+        {"provider": "anthropic", "model": "k3-256k"},
+        {"provider": "poe", "model": "deepseek-v4-pro"},
+    ]
+
+    calls = []
+
+    class FakeClient:
+        def generate_content_stream(self, **kwargs):
+            calls.append(kwargs)
+            return "目标译文一\n目标译文二"
+
+    translator._get_llm_client = lambda: FakeClient()
+    translator._stream_with_token_cutoff = lambda **kwargs: (_ for _ in ()).throw(
+        AssertionError("fallback must not use the primary Anthropic transport")
+    )
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier.verify_translation",
+        lambda **kwargs: (kwargs["translated_text"], "complete"),
+    )
+
+    translated, exhausted = translator._run_translation(
+        SimpleNamespace(file_name="target.txt"),
+        "目标原文一\n目标原文二",
+        "",
+        exemplar=[
+            ("示例甲原文", "示例甲译文"),
+            ("示例乙原文", "示例乙译文"),
+        ],
+        model_config={"provider": "poe", "model": "deepseek-v4-pro"},
+    )
+
+    assert translated == "目标译文一\n目标译文二"
+    assert exhausted is False
+    assert len(calls) == 1
+    assert calls[0]["provider"] == "poe"
+    assert calls[0]["model"] == "deepseek-v4-pro"
+    assert [message["role"] for message in calls[0]["contents"]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+
+
 def test_empty_continuation_is_retried_without_poisoning_conversation(monkeypatch):
     translator = object.__new__(NovelTranslator)
     translator._embedding_provider = None
@@ -176,7 +366,9 @@ def test_empty_continuation_is_retried_without_poisoning_conversation(monkeypatc
     model_outputs = iter(["译文一\n译文二", "", "译文三\n译文四"])
     requests = []
 
-    def fake_stream(*, messages, system_text, max_output_tokens, operation_name):
+    def fake_stream(
+        *, messages, system_text, max_output_tokens, operation_name, model_config
+    ):
         requests.append([message.copy() for message in messages])
         return next(model_outputs)
 
@@ -232,7 +424,9 @@ def test_http_400_continuation_is_retried_as_translation_failure(monkeypatch):
     calls = 0
     requests = []
 
-    def fake_stream(*, messages, system_text, max_output_tokens, operation_name):
+    def fake_stream(
+        *, messages, system_text, max_output_tokens, operation_name, model_config
+    ):
         nonlocal calls
         calls += 1
         requests.append([message.copy() for message in messages])
@@ -282,7 +476,9 @@ def test_exhausted_http_400_preserves_prefix_and_marks_chapter_failed(monkeypatc
 
     calls = 0
 
-    def fake_stream(*, messages, system_text, max_output_tokens, operation_name):
+    def fake_stream(
+        *, messages, system_text, max_output_tokens, operation_name, model_config
+    ):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -470,14 +666,17 @@ def test_existing_incomplete_translation_continues_as_assistant_prefix(monkeypat
 
     requests = []
 
-    def fake_stream(*, messages, system_text, max_output_tokens, operation_name):
+    def fake_stream(
+        *, messages, system_text, max_output_tokens, operation_name, model_config
+    ):
         requests.append(messages.copy())
         return "译文四"
 
     translator._stream_with_token_cutoff = fake_stream
+    verdicts = iter(["continue", "complete"])
     monkeypatch.setattr(
         "pdf2epub.html_translation.novel_verifier.verify_translation",
-        lambda **kwargs: (kwargs["translated_text"], "complete"),
+        lambda **kwargs: (kwargs["translated_text"], next(verdicts)),
     )
 
     translated, exhausted = translator._run_translation(
@@ -498,424 +697,342 @@ def test_existing_incomplete_translation_continues_as_assistant_prefix(monkeypat
     assert requests[0][1]["content"] == "译文一\n译文二\n译文三"
 
 
-def test_resume_reopens_completed_unit_when_translation_is_short(tmp_path):
+def test_continuation_repairs_only_new_split_tail_before_full_verification(
+    monkeypatch,
+):
     translator = object.__new__(NovelTranslator)
-    translator.resume = True
-    translator.state_path = tmp_path / "novel_state.json"
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    source_path = tmp_path / "034_chapter.txt"
-    source_path.write_text("原文一\n原文二", encoding="utf-8")
-    destination = translator.translated_dir / source_path.name
-    destination.write_text("译文一", encoding="utf-8")
-    NovelState(current_unit_index=1, completed_units=[0]).save(translator.state_path)
-    unit = SimpleNamespace(
-        spine_index=0,
-        has_content=True,
-        text_path=source_path,
-        file_name="chapter",
-    )
-    pending_unit = SimpleNamespace(
-        spine_index=1,
-        has_content=False,
-        text_path=None,
-        file_name="pending",
-    )
-
-    calls = []
-
-    def fake_translate_chapter(target, existing_translation=None):
-        calls.append(existing_translation)
-        destination.write_text("译文一\n译文二", encoding="utf-8")
-        return False
-
-    translator._translate_chapter = fake_translate_chapter
-    translator._validate_existing_translation = lambda target: False
-
-    summary = translator.translate_all([unit, pending_unit])
-
-    assert calls == ["译文一"]
-    assert destination.read_text(encoding="utf-8") == "译文一\n译文二"
-    assert summary["translated"] == 1
-
-
-def test_greedy_retry_changes_exemplars_only_after_failure(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    def unit(index, name, source_suffix="一\n二"):
-        source = tmp_path / f"{index:03d}_{name}.txt"
-        source.write_text(
-            "\n".join(f"{name}原文{part}" for part in source_suffix.splitlines()),
-            encoding="utf-8",
-        )
-        return SimpleNamespace(
-            spine_index=index,
-            file_name=name,
-            text_path=source,
-            has_content=True,
-        )
-
-    seed = unit(0, "seed", "一\n二\n三")
-    backup = unit(1, "backup")
-    early_failure = unit(2, "early")
-    bridge = unit(3, "bridge")
-    later_failure = unit(4, "later")
-    (translator.translated_dir / seed.text_path.name).write_text(
-        "seed译文一\nseed译文二\nseed译文三",
-        encoding="utf-8",
-    )
-    (translator.translated_dir / backup.text_path.name).write_text(
-        "backup译文一\nbackup译文二",
-        encoding="utf-8",
-    )
-
-    calls = []
-
-    def fake_translate_chapter(
-        target,
-        existing_translation=None,
-        exemplar=None,
-        max_attempts=1,
-        extract_glossary=True,
-    ):
-        reference_names = tuple(
-            reference_source.split("原文", 1)[0]
-            for reference_source, _ in exemplar
-        )
-        calls.append((target.file_name, reference_names, max_attempts))
-        assert extract_glossary is False
-
-        succeeds = {
-            ("early", ("seed", "backup")),
-            ("bridge", ("seed", "backup")),
-            ("later", ("seed", "bridge")),
-        }
-        if (target.file_name, reference_names) not in succeeds:
-            return True
-
-        (translator.translated_dir / target.text_path.name).write_text(
-            f"{target.file_name}译文一\n{target.file_name}译文二",
-            encoding="utf-8",
-        )
-        return False
-
-    translator._translate_chapter = fake_translate_chapter
-
-    persisted = []
-    result = translator._retry_failed_greedily(
-        [early_failure, bridge, later_failure],
-        [seed, backup, early_failure, bridge, later_failure],
-        {seed.spine_index, backup.spine_index},
-        progress_callback=lambda references, attempted, validated: persisted.append(
-            (tuple(references), set(attempted), set(validated))
-        ),
-    )
-
-    assert calls == [
-        ("early", ("seed",), 1),
-        ("early", ("seed", "backup"), 1),
-        ("bridge", ("seed", "backup"), 1),
-        ("later", ("seed", "backup"), 1),
-        ("later", ("seed", "bridge"), 1),
+    translator._embedding_provider = "local"
+    translator._embedding_model = "embedding"
+    translator._hallucination_threshold = 0.6
+    translator._strip_model_configs = None
+    translator._get_model_configs = lambda: [
+        {"provider": "anthropic", "model": "test-model"}
     ]
-    assert result["attempts"] == 5
-    assert result["recovered"] == 3
-    assert result["remaining"] == []
-    assert result["reference_spine_indices"] == [0, 3]
-    assert persisted[-1][0] == (0, 3)
-    assert (4, (0, 3)) in persisted[-1][1]
-    assert persisted[-1][2] == {0, 1, 2, 3, 4}
-
-
-def test_greedy_retry_does_not_mark_provider_error_as_exemplar_failure(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    seed_source = tmp_path / "000_seed.txt"
-    seed_source.write_text("原文一\n原文二", encoding="utf-8")
-    seed = SimpleNamespace(
-        spine_index=0,
-        file_name="seed",
-        text_path=seed_source,
-        has_content=True,
+    translator._get_llm_client = lambda: object()
+    translator._stream_with_token_cutoff = lambda **kwargs: (
+        "拆开的译文上\n拆开的译文下\n末行译文"
     )
-    (translator.translated_dir / seed_source.name).write_text(
-        "译文一\n译文二", encoding="utf-8"
+    repaired_inputs = []
+
+    def fake_repair(source_lines, translated_lines, *args, **kwargs):
+        repaired_inputs.append((source_lines, translated_lines))
+        return ["拆开的译文上拆开的译文下", "末行译文"]
+
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.embedding_utils.repair_split_lines_embedding",
+        fake_repair,
+    )
+    verdicts = iter(["continue", "complete"])
+    monkeypatch.setattr(
+        "pdf2epub.html_translation.novel_verifier.verify_translation",
+        lambda **kwargs: (kwargs["translated_text"], next(verdicts)),
     )
 
-    target_source = tmp_path / "001_target.txt"
-    target_source.write_text("目标一\n目标二", encoding="utf-8")
-    target = SimpleNamespace(
-        spine_index=1,
-        file_name="target",
-        text_path=target_source,
-        has_content=True,
-    )
-    translator._translate_chapter = lambda *args, **kwargs: (_ for _ in ()).throw(
-        RuntimeError("provider unavailable")
-    )
-    persisted = []
-
-    with pytest.raises(RuntimeError, match="provider unavailable"):
-        translator._retry_failed_greedily(
-            [target],
-            [seed, target],
-            {seed.spine_index},
-            progress_callback=lambda references, attempted, validated: persisted.append(
-                (tuple(references), set(attempted), set(validated))
-            ),
-        )
-
-    assert persisted == [((0,), set(), {0})]
-
-
-def test_greedy_retry_does_not_persist_validation_before_glossary(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    seed_source = tmp_path / "000_seed.txt"
-    seed_source.write_text("原文一\n原文二", encoding="utf-8")
-    seed = SimpleNamespace(
-        spine_index=0,
-        file_name="seed",
-        text_path=seed_source,
-        has_content=True,
-    )
-    (translator.translated_dir / seed_source.name).write_text(
-        "译文一\n译文二", encoding="utf-8"
+    translated, failed = translator._run_translation(
+        SimpleNamespace(file_name="chapter.txt"),
+        "原文一\n原文二\n原文三\n原文四",
+        "",
+        existing_translation="译文一\n译文二",
     )
 
-    target_source = tmp_path / "001_target.txt"
-    target_source.write_text("目标一\n目标二", encoding="utf-8")
-    target = SimpleNamespace(
-        spine_index=1,
-        file_name="target",
-        text_path=target_source,
-        has_content=True,
+    assert failed is False
+    assert translated == (
+        "译文一\n译文二\n拆开的译文上拆开的译文下\n末行译文"
     )
-
-    def translate_target(*args, **kwargs):
-        (translator.translated_dir / target_source.name).write_text(
-            "目标译文一\n目标译文二", encoding="utf-8"
-        )
-        return False
-
-    translator._translate_chapter = translate_target
-    translator._refresh_translation_glossary = lambda unit: (_ for _ in ()).throw(
-        RuntimeError("glossary unavailable")
-    )
-    state_path = tmp_path / "novel_state.json"
-
-    def persist(references, attempted, validated):
-        NovelState(validated_spine_indices=sorted(validated)).save(state_path)
-
-    with pytest.raises(RuntimeError, match="glossary unavailable"):
-        translator._retry_failed_greedily(
-            [target],
-            [seed, target],
-            {seed.spine_index},
-            progress_callback=persist,
-        )
-
-    assert NovelState.load(state_path).validated_spine_indices == [0]
-
-
-def test_translate_all_keeps_new_chapters_zero_shot_and_recovers_failures(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.resume = False
-    translator.state_path = tmp_path / "novel_state.json"
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    units = []
-    for index in range(6):
-        source = tmp_path / f"{index:03d}_chapter.txt"
-        source.write_text(f"原文{index}一\n原文{index}二", encoding="utf-8")
-        units.append(SimpleNamespace(
-            spine_index=index,
-            file_name=f"chapter-{index}",
-            text_path=source,
-            has_content=True,
-        ))
-
-    calls = []
-
-    def fake_translate_chapter(
-        target,
-        existing_translation=None,
-        exemplar=None,
-        max_attempts=1,
-        extract_glossary=True,
-    ):
-        reference_source = exemplar[-1][0] if exemplar else None
-        calls.append((target.spine_index, reference_source, max_attempts))
-        destination = translator.translated_dir / target.text_path.name
-        if target.spine_index < 3 and exemplar is None:
-            destination.write_text("未完成", encoding="utf-8")
-            return True
-
-        destination.write_text(
-            f"译文{target.spine_index}一\n译文{target.spine_index}二",
-            encoding="utf-8",
-        )
-        return False
-
-    translator._translate_chapter = fake_translate_chapter
-    greedy_calls = []
-
-    def fake_greedy_retry(
-        failed,
-        all_units,
-        validated_spines,
-        seed=None,
-        attempted_pairs=None,
-        progress_callback=None,
-    ):
-        greedy_calls.append((
-            [unit.spine_index for unit in failed],
-            [unit.spine_index for unit, _ in seed] if seed else [],
-        ))
-        for target in failed:
-            (translator.translated_dir / target.text_path.name).write_text(
-                f"译文{target.spine_index}一\n译文{target.spine_index}二",
-                encoding="utf-8",
-            )
-            validated_spines.add(target.spine_index)
-        return {
-            "attempts": len(failed),
-            "recovered": len(failed),
-            "remaining": [],
-            "reference_spine_indices": [0],
-        }
-
-    translator._retry_failed_greedily = fake_greedy_retry
-
-    summary = translator.translate_all(units)
-
-    assert greedy_calls == [
-        ([0], []),
-        ([1], [0]),
-        ([2], [0]),
+    assert repaired_inputs == [
+        (["原文三", "原文四"], ["拆开的译文上", "拆开的译文下", "末行译文"])
     ]
-    assert calls == [
-        (0, None, 1),
-        (1, None, 1),
-        (2, None, 1),
-        (3, None, 1),
-        (4, None, 1),
-        (5, None, 1),
-    ]
-    assert summary["hallucinated"] == 3
-    assert summary["greedy_attempts"] == 3
-    assert summary["greedy_recovered"] == 3
-    assert summary["unresolved"] == 0
 
 
-def test_resume_after_completed_first_pass_returns_directly_to_greedy(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.resume = True
-    translator.state_path = tmp_path / "novel_state.json"
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    units = []
-    for index in range(3):
-        source = tmp_path / f"{index:03d}_chapter.txt"
-        source.write_text(f"原文{index}一\n原文{index}二", encoding="utf-8")
-        units.append(SimpleNamespace(
-            spine_index=index,
-            file_name=f"chapter-{index}",
-            text_path=source,
-            has_content=True,
-        ))
-
-    (translator.translated_dir / units[0].text_path.name).write_text(
-        "译文零一\n译文零二",
+def _recovery_unit(tmp_path, index, name, lines=2):
+    source = tmp_path / f"{index:03d}_{name}.txt"
+    source.write_text(
+        "\n".join(f"{name}原文{line}" for line in range(lines)),
         encoding="utf-8",
     )
-    (translator.translated_dir / units[1].text_path.name).write_text(
-        "未完成",
-        encoding="utf-8",
-    )
-    NovelState(
-        current_unit_index=3,
-        completed_units=[0, 1, 2],
-        validated_spine_indices=[0],
-        recovery_exemplar_spine_indices=[0],
-        recovery_attempted_states=[(1, (0,))],
-    ).save(translator.state_path)
-
-    translator._translate_chapter = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("a completed first pass must not restart ordinary retries")
-    )
-    translator._validate_existing_translation = lambda unit: False
-    greedy_calls = []
-
-    def fake_greedy_retry(
-        failed,
-        all_units,
-        validated_spines,
-        seed=None,
-        attempted_pairs=None,
-        progress_callback=None,
-    ):
-        greedy_calls.append({
-            "failed": [unit.spine_index for unit in failed],
-            "seed": [unit.spine_index for unit, _ in seed],
-            "attempted": set(attempted_pairs),
-        })
-        return {
-            "attempts": 2,
-            "recovered": 1,
-            "remaining": [2],
-            "reference_spine_indices": [0],
-        }
-
-    translator._retry_failed_greedily = fake_greedy_retry
-
-    summary = translator.translate_all(units)
-
-    assert greedy_calls == [{
-        "failed": [1, 2],
-        "seed": [0],
-        "attempted": {(1, (0,))},
-    }]
-    assert summary["translated"] == 0
-    assert summary["skipped"] == 3
-    assert summary["greedy_attempts"] == 2
-    assert summary["greedy_recovered"] == 1
-    assert summary["unresolved"] == 1
-
-
-def test_resume_skips_validated_output_even_before_completed_cursor(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.resume = True
-    translator.state_path = tmp_path / "novel_state.json"
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    source = tmp_path / "000_chapter.txt"
-    source.write_text("原文一\n原文二", encoding="utf-8")
-    translated = translator.translated_dir / source.name
-    translated.write_text("译文一\n译文二", encoding="utf-8")
-    recovered = SimpleNamespace(
-        spine_index=0,
-        file_name="chapter",
+    return SimpleNamespace(
+        spine_index=index,
+        file_name=name,
         text_path=source,
         has_content=True,
     )
+
+
+def _write_complete_pair(translator, unit):
+    source_lines = [
+        line for line in unit.text_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    (translator.translated_dir / unit.text_path.name).write_text(
+        "\n".join(f"{unit.file_name}译文{index}" for index, _ in enumerate(source_lines)),
+        encoding="utf-8",
+    )
+
+
+def _make_recovery_translator(tmp_path, models=None):
+    translator = object.__new__(NovelTranslator)
+    translator.translated_dir = tmp_path / "translated_novel"
+    translator.translated_dir.mkdir()
+    translator.glossary_manager = None
+    translator._get_model_configs = lambda: models or [
+        {"provider": "kimi", "model": "k3-256k"},
+        {"provider": "poe", "model": "deepseek-v4-pro"},
+    ]
+    return translator
+
+
+def test_recovery_advances_models_and_example_counts_without_replacement(tmp_path):
+    models = [
+        {"provider": "kimi", "model": "k3-256k"},
+        {"provider": "poe", "model": "deepseek-v4-pro"},
+        {"provider": "third", "model": "frontier"},
+    ]
+    translator = _make_recovery_translator(tmp_path, models)
+    seed_a = _recovery_unit(tmp_path, 0, "seed-a", lines=4)
+    seed_b = _recovery_unit(tmp_path, 1, "seed-b", lines=3)
+    target = _recovery_unit(tmp_path, 2, "target")
+    _write_complete_pair(translator, seed_a)
+    _write_complete_pair(translator, seed_b)
+
+    calls = []
+
+    def fake_translate(unit, *, exemplar=None, model_config=None, **kwargs):
+        example_count = len(exemplar or [])
+        identity = (model_config["provider"], model_config["model"])
+        calls.append((identity, example_count, tuple(exemplar or [])))
+        if identity == ("third", "frontier") and example_count == 1:
+            _write_complete_pair(translator, unit)
+            return False
+        return True
+
+    translator._translate_chapter = fake_translate
+    stages = {}
+    origins = {}
+    validated = {0, 1}
+    persisted = []
+
+    result = translator._recover_failed_with_model_stages(
+        [target],
+        [seed_a, seed_b, target],
+        validated,
+        stages,
+        origins,
+        progress_callback=lambda refs, current, current_origins, valid: persisted.append(
+            (tuple(refs), dict(current), dict(current_origins), set(valid))
+        ),
+    )
+
+    assert [(identity, count) for identity, count, _ in calls] == [
+        (("kimi", "k3-256k"), 0),
+        (("kimi", "k3-256k"), 1),
+        (("kimi", "k3-256k"), 2),
+        (("poe", "deepseek-v4-pro"), 0),
+        (("poe", "deepseek-v4-pro"), 1),
+        (("poe", "deepseek-v4-pro"), 2),
+        (("third", "frontier"), 0),
+        (("third", "frontier"), 1),
+    ]
+    assert all(snapshot[0] == (0, 1) for snapshot in persisted)
+    first_example = calls[1][2][0]
+    assert all(
+        not examples or examples[0] == first_example
+        for _, _, examples in calls
+    )
+    assert origins[2] == ("third", "frontier", 1)
+    assert result["remaining"] == []
+    assert result["recovered_by_model"] == {"third/frontier": 1}
+
+
+def test_recovery_resumes_after_persisted_primary_two_example_failure(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    seed_a = _recovery_unit(tmp_path, 0, "seed-a")
+    seed_b = _recovery_unit(tmp_path, 1, "seed-b")
+    target = _recovery_unit(tmp_path, 2, "target")
+    for seed in (seed_a, seed_b):
+        _write_complete_pair(translator, seed)
+
+    calls = []
+
+    def fake_translate(unit, *, exemplar=None, model_config=None, **kwargs):
+        calls.append((model_config["provider"], len(exemplar or [])))
+        _write_complete_pair(translator, unit)
+        return False
+
+    translator._translate_chapter = fake_translate
+    stages = {(2, "kimi", "k3-256k"): 2}
+
+    result = translator._recover_failed_with_model_stages(
+        [target],
+        [seed_a, seed_b, target],
+        {0, 1},
+        stages,
+        {},
+        references=[
+            (seed_a, translator._translation_pair(seed_a)),
+            (seed_b, translator._translation_pair(seed_b)),
+        ],
+    )
+
+    assert calls == [("poe", 0)]
+    assert result["remaining"] == []
+
+
+def test_provider_exception_does_not_advance_recovery_stage(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    seed = _recovery_unit(tmp_path, 0, "seed")
+    target = _recovery_unit(tmp_path, 1, "target")
+    _write_complete_pair(translator, seed)
+    translator._translate_chapter = lambda *args, **kwargs: (_ for _ in ()).throw(
+        RuntimeError("provider unavailable")
+    )
+    stages = {}
+    persisted = []
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        translator._recover_failed_with_model_stages(
+            [target],
+            [seed, target],
+            {0},
+            stages,
+            {},
+            progress_callback=lambda refs, current, origins, valid: persisted.append(
+                dict(current)
+            ),
+        )
+
+    assert stages == {}
+    assert persisted == [{}]
+
+
+def test_body_success_is_persisted_before_best_effort_glossary(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    translator.glossary_manager = SimpleNamespace(
+        rollback_chapter=lambda chapter: None,
+    )
+    seed = _recovery_unit(tmp_path, 0, "seed")
+    target = _recovery_unit(tmp_path, 1, "target")
+    _write_complete_pair(translator, seed)
+
+    def fake_translate(unit, **kwargs):
+        _write_complete_pair(translator, unit)
+        return False
+
+    translator._translate_chapter = fake_translate
+    translator._refresh_translation_glossary = lambda *args, **kwargs: (
+        _ for _ in ()
+    ).throw(RuntimeError("glossary unavailable"))
+    persisted = []
+
+    result = translator._recover_failed_with_model_stages(
+        [target],
+        [seed, target],
+        {0},
+        {},
+        {},
+        progress_callback=lambda refs, stages, origins, valid: persisted.append(
+            (dict(origins), set(valid))
+        ),
+    )
+
+    assert result["remaining"] == []
+    assert persisted[-1] == ({1: ("kimi", "k3-256k", 0)}, {0, 1})
+
+
+def test_recovery_example_selection_prefers_fallback_then_primary_recovery(
+    tmp_path,
+):
+    translator = _make_recovery_translator(tmp_path)
+    ordinary = _recovery_unit(tmp_path, 0, "ordinary", lines=20)
+    primary_recovered = _recovery_unit(tmp_path, 1, "primary", lines=3)
+    fallback_recovered = _recovery_unit(tmp_path, 2, "fallback", lines=2)
+    for unit in (ordinary, primary_recovered, fallback_recovered):
+        _write_complete_pair(translator, unit)
+
+    selected = translator._select_recovery_exemplars(
+        [ordinary, primary_recovered, fallback_recovered],
+        {0, 1, 2},
+        set(),
+        success_origins={
+            0: ("kimi", "k3-256k", 0),
+            1: ("kimi", "k3-256k", 2),
+            2: ("poe", "deepseek-v4-pro", 2),
+        },
+    )
+
+    assert [unit.spine_index for unit, _ in selected] == [2, 1]
+
+
+def test_recovery_persists_longer_verified_partial_for_next_stage(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    translator._count_tokens = lambda text: 1
+    target = _recovery_unit(tmp_path, 1, "target", lines=3)
+    destination = translator.translated_dir / target.text_path.name
+    destination.write_text("已验证前缀一", encoding="utf-8")
+    translator._run_translation = lambda *args, **kwargs: (
+        "已验证前缀一\n已验证前缀二",
+        True,
+    )
+
+    assert translator._translate_chapter(
+        target,
+        existing_translation="已验证前缀一",
+        save_best_effort=False,
+    ) is True
+    assert destination.read_text(encoding="utf-8") == (
+        "已验证前缀一\n已验证前缀二"
+    )
+
+
+def test_recovery_does_not_replace_partial_with_shorter_failure(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    translator._count_tokens = lambda text: 1
+    target = _recovery_unit(tmp_path, 1, "target", lines=3)
+    destination = translator.translated_dir / target.text_path.name
+    destination.write_text("前缀一\n前缀二", encoding="utf-8")
+    translator._run_translation = lambda *args, **kwargs: ("退化输出", True)
+
+    assert translator._translate_chapter(
+        target,
+        existing_translation="前缀一\n前缀二",
+        save_best_effort=False,
+    ) is True
+    assert destination.read_text(encoding="utf-8") == "前缀一\n前缀二"
+
+
+def test_recovery_reads_each_stage_from_latest_persisted_partial(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    seed = _recovery_unit(tmp_path, 0, "seed")
+    target = _recovery_unit(tmp_path, 1, "target")
+    _write_complete_pair(translator, seed)
+    destination = translator.translated_dir / target.text_path.name
+    destination.write_text("前缀一", encoding="utf-8")
+    seen = []
+
+    def fake_translate(unit, *, existing_translation=None, **kwargs):
+        seen.append(existing_translation)
+        if len(seen) == 1:
+            destination.write_text("前缀一\n前缀二", encoding="utf-8")
+        return True
+
+    translator._translate_chapter = fake_translate
+    translator._recover_failed_with_model_stages(
+        [target], [seed, target], {0}, {}, {}
+    )
+
+    assert seen[:2] == ["前缀一", "前缀一\n前缀二"]
+
+
+def test_resume_skips_validated_output_even_before_completed_cursor(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    translator.resume = True
+    translator.state_path = tmp_path / "novel_state.json"
+    translator._embedding_provider = None
+    translator._embedding_model = "unused"
+    translator._hallucination_threshold = 0.75
+    translator._strip_model_configs = None
+
+    recovered = _recovery_unit(tmp_path, 0, "chapter")
+    _write_complete_pair(translator, recovered)
     trailing = SimpleNamespace(
         spine_index=1,
         file_name="trailing",
@@ -923,48 +1040,72 @@ def test_resume_skips_validated_output_even_before_completed_cursor(tmp_path):
         has_content=False,
     )
     NovelState(validated_spine_indices=[0]).save(translator.state_path)
-
     translator._validate_existing_translation = lambda unit: (_ for _ in ()).throw(
         AssertionError("persisted validation must bypass revalidation")
     )
     translator._translate_chapter = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("persisted validation must bypass zero-shot translation")
+        AssertionError("persisted validation must bypass translation")
     )
 
     summary = translator.translate_all([recovered, trailing])
 
     assert summary["translated"] == 0
     assert summary["skipped"] == 2
-    restored = NovelState.load(translator.state_path)
-    assert restored.current_unit_index == 2
-    assert restored.completed_units == [0, 1]
+    assert NovelState.load(translator.state_path).current_unit_index == 2
 
 
-def test_resume_repairs_existing_excess_lines_before_greedy_retry(
+def test_resume_routes_invalid_completed_output_to_unified_recovery(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    translator.resume = True
+    translator.state_path = tmp_path / "novel_state.json"
+
+    seed = _recovery_unit(tmp_path, 0, "seed")
+    target = _recovery_unit(tmp_path, 1, "target")
+    _write_complete_pair(translator, seed)
+    (translator.translated_dir / target.text_path.name).write_text(
+        "错误输出一\n错误输出二", encoding="utf-8"
+    )
+    NovelState(
+        current_unit_index=2,
+        validated_spine_indices=[0],
+        recovery_exemplar_spine_indices=[0],
+    ).save(translator.state_path)
+    translator._validate_existing_translation = lambda unit: False
+    observed = []
+
+    def fake_recovery(
+        failed, all_units, validated, stages, origins, **kwargs
+    ):
+        observed.append(([unit.spine_index for unit in failed], dict(stages)))
+        return {
+            "attempts": 0,
+            "recovered": 0,
+            "remaining": [1],
+            "reference_spine_indices": [0],
+            "recovered_by_model": {},
+        }
+
+    translator._recover_failed_with_model_stages = fake_recovery
+    summary = translator.translate_all([seed, target])
+
+    assert observed == [([1], {(1, "kimi", "k3-256k"): 0})]
+    assert summary["unresolved"] == 1
+
+
+def test_resume_repairs_existing_excess_lines_before_recovery(
     tmp_path,
     monkeypatch,
 ):
-    translator = object.__new__(NovelTranslator)
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
+    translator = _make_recovery_translator(tmp_path)
     translator._embedding_provider = "local"
     translator._embedding_model = "test"
     translator._hallucination_threshold = 0.6
     translator._strip_model_configs = None
-    translator._get_model_configs = lambda: []
     translator._get_llm_client = lambda: object()
 
-    source_path = tmp_path / "chapter.txt"
-    source_path.write_text("原文一\n原文二", encoding="utf-8")
-    destination = translator.translated_dir / source_path.name
-    destination.write_text("译文一上\n译文一下\n译文二", encoding="utf-8")
-    unit = SimpleNamespace(
-        spine_index=0,
-        has_content=True,
-        text_path=source_path,
-        file_name="chapter",
-    )
-
+    unit = _recovery_unit(tmp_path, 0, "chapter")
+    destination = translator.translated_dir / unit.text_path.name
+    destination.write_text("译文一上\n译文一下", encoding="utf-8")
     monkeypatch.setattr(
         "pdf2epub.html_translation.novel_verifier.verify_translation",
         lambda **kwargs: ("译文一上译文一下\n译文二", "complete"),
@@ -975,190 +1116,150 @@ def test_resume_repairs_existing_excess_lines_before_greedy_retry(
     assert translator._translation_pair(unit) is not None
 
 
-def test_resume_routes_exact_line_failed_output_back_to_recovery(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.resume = True
-    translator.state_path = tmp_path / "novel_state.json"
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-
-    units = []
-    for index in range(3):
-        source = tmp_path / f"{index:03d}_chapter.txt"
-        source.write_text(f"原文{index}一\n原文{index}二", encoding="utf-8")
-        units.append(SimpleNamespace(
-            spine_index=index,
-            file_name=f"chapter-{index}",
-            text_path=source,
-            has_content=index < 2,
-        ))
-
-    for index in range(2):
-        (translator.translated_dir / units[index].text_path.name).write_text(
-            f"译文{index}一\n译文{index}二",
-            encoding="utf-8",
-        )
-    NovelState(
-        current_unit_index=2,
-        completed_units=[0, 1],
-        validated_spine_indices=[0],
-    ).save(translator.state_path)
-
-    translator._validate_existing_translation = lambda unit: False
-    translator._translate_chapter = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("an invalid completed output must use recovery")
-    )
-    recovery_calls = []
-
-    def fake_greedy_retry(
-        failed,
-        all_units,
-        validated_spines,
-        seed=None,
-        attempted_pairs=None,
-        progress_callback=None,
-    ):
-        recovery_calls.append((
-            [unit.spine_index for unit in failed],
-            set(validated_spines),
-        ))
-        return {
-            "attempts": 1,
-            "recovered": 0,
-            "remaining": [1],
-            "reference_spine_indices": [0],
-        }
-
-    translator._retry_failed_greedily = fake_greedy_retry
-
-    summary = translator.translate_all(units)
-
-    assert recovery_calls == [([1], {0})]
-    assert summary["unresolved"] == 1
-    restored = NovelState.load(translator.state_path)
-    assert restored.validated_spine_indices == [0]
-
-
 def test_exact_line_output_is_not_an_exemplar_without_validation(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-
-    source = tmp_path / "chapter.txt"
-    source.write_text("原文一\n原文二", encoding="utf-8")
-    unit = SimpleNamespace(
-        spine_index=7,
-        file_name="chapter",
-        text_path=source,
-        has_content=True,
-    )
-    (translator.translated_dir / source.name).write_text(
-        "错误输出一\n错误输出二", encoding="utf-8"
-    )
+    translator = _make_recovery_translator(tmp_path)
+    unit = _recovery_unit(tmp_path, 7, "chapter")
+    _write_complete_pair(translator, unit)
 
     assert translator._translation_pair(unit) is not None
-    assert translator._select_longest_exemplars(
+    assert translator._select_recovery_exemplars(
         [unit], set(), set(), limit=1
     ) == []
 
 
-def test_novel_state_persists_recovery_exemplars_and_attempted_sets(tmp_path):
+def test_novel_state_persists_unified_stages_provenance_and_examples(tmp_path):
     state_path = tmp_path / "novel_state.json"
     NovelState(
         current_unit_index=8,
-        completed_units=[0, 1],
         validated_spine_indices=[0, 1],
         recovery_exemplar_spine_indices=[4, 7],
-        recovery_attempted_states=[(9, (4, 7))],
+        model_recovery_stages={
+            (9, "kimi", "k3-256k"): 2,
+            (9, "poe", "deepseek-v4-pro"): 1,
+        },
+        success_origins={7: ("poe", "deepseek-v4-pro", 2)},
     ).save(state_path)
 
     restored = NovelState.load(state_path)
 
     assert restored.validated_spine_indices == [0, 1]
     assert restored.recovery_exemplar_spine_indices == [4, 7]
-    assert restored.recovery_attempted_states == [(9, (4, 7))]
-    assert restored.validation_tracking_enabled is True
+    assert restored.model_recovery_stages == {
+        (9, "kimi", "k3-256k"): 2,
+        (9, "poe", "deepseek-v4-pro"): 1,
+    }
+    assert restored.success_origins == {
+        7: ("poe", "deepseek-v4-pro", 2),
+    }
 
 
-def test_novel_state_recognizes_legacy_files_without_validation_tracking(tmp_path):
+def test_novel_state_migrates_old_attempts_without_old_example_selection(tmp_path):
     state_path = tmp_path / "novel_state.json"
     state_path.write_text(
-        '{"current_unit_index": 3, "completed_units": [0, 1, 2]}',
+        json.dumps({
+            "current_unit_index": 10,
+            "validated_spine_indices": [0],
+            "recovery_exemplar_spine_indices": [8, 9],
+            "recovery_attempted_states": [
+                [4, [0]],
+                [4, [0, 1]],
+                [4, [0, 2]],
+            ],
+            "fallback_attempted_states": [
+                [4, "poe", "deepseek-v4-pro"],
+            ],
+            "recovery_state_version": 2,
+        }),
         encoding="utf-8",
     )
 
     restored = NovelState.load(state_path)
 
-    assert restored.validation_tracking_enabled is False
-    assert restored.validated_spine_indices == []
+    assert restored.recovery_exemplar_spine_indices == []
+    assert restored.legacy_primary_recovery_stages == {4: 2}
+    assert restored.model_recovery_stages == {
+        (4, "poe", "deepseek-v4-pro"): 2,
+    }
 
 
-def test_retranslation_invalidates_and_revalidates_persisted_state(tmp_path):
+def test_translate_all_persists_migrated_stage_without_self_clearing(tmp_path):
+    translator = _make_recovery_translator(tmp_path)
+    translator.resume = True
+    translator.state_path = tmp_path / "novel_state.json"
+    seed = _recovery_unit(tmp_path, 0, "seed")
+    target = _recovery_unit(tmp_path, 1, "target")
+    _write_complete_pair(translator, seed)
+    (translator.translated_dir / target.text_path.name).write_text(
+        "拒绝一\n拒绝二", encoding="utf-8"
+    )
+    translator.state_path.write_text(
+        json.dumps({
+            "current_unit_index": 2,
+            "validated_spine_indices": [0],
+            "recovery_attempted_states": [[1, [0, 2]]],
+            "recovery_state_version": 2,
+        }),
+        encoding="utf-8",
+    )
+    translator._validate_existing_translation = lambda unit: (_ for _ in ()).throw(
+        AssertionError("persisted recovery must not re-enter primary validation")
+    )
+
+    def fake_recovery(
+        failed, all_units, validated, stages, origins,
+        references=None, progress_callback=None,
+    ):
+        assert stages == {(1, "kimi", "k3-256k"): 2}
+        stages[(1, "poe", "deepseek-v4-pro")] = 0
+        origins[1] = ("poe", "deepseek-v4-pro", 0)
+        validated.add(1)
+        progress_callback([0], stages, origins, validated)
+        return {
+            "attempts": 1,
+            "recovered": 1,
+            "remaining": [],
+            "reference_spine_indices": [0],
+            "recovered_by_model": {"poe/deepseek-v4-pro": 1},
+        }
+
+    translator._recover_failed_with_model_stages = fake_recovery
+    summary = translator.translate_all([seed, target])
+    restored = NovelState.load(translator.state_path)
+
+    assert summary["unresolved"] == 0
+    assert restored.validated_spine_indices == [0, 1]
+    assert restored.model_recovery_stages == {
+        (1, "kimi", "k3-256k"): 2,
+        (1, "poe", "deepseek-v4-pro"): 0,
+    }
+    assert restored.success_origins[1] == ("poe", "deepseek-v4-pro", 0)
+
+
+def test_retranslation_invalidates_unified_recovery_state(tmp_path):
     translator = object.__new__(NovelTranslator)
     translator.state_path = tmp_path / "novel_state.json"
     NovelState(
         validated_spine_indices=[3, 4],
         recovery_exemplar_spine_indices=[3, 4],
-        recovery_attempted_states=[(3, (4,)), (5, (3, 4))],
+        model_recovery_stages={
+            (3, "kimi", "k3-256k"): 2,
+            (3, "poe", "deepseek-v4-pro"): 1,
+            (5, "kimi", "k3-256k"): 2,
+        },
+        success_origins={
+            3: ("poe", "deepseek-v4-pro", 1),
+            4: ("kimi", "k3-256k", 0),
+        },
     ).save(translator.state_path)
 
     translator.invalidate_translation_validation(3)
     invalidated = NovelState.load(translator.state_path)
     assert invalidated.validated_spine_indices == [4]
     assert invalidated.recovery_exemplar_spine_indices == [4]
-    assert invalidated.recovery_attempted_states == []
+    assert invalidated.model_recovery_stages == {}
+    assert invalidated.success_origins == {
+        4: ("kimi", "k3-256k", 0),
+    }
 
     translator.mark_translation_validated(3)
-    revalidated = NovelState.load(translator.state_path)
-    assert revalidated.validated_spine_indices == [3, 4]
-
-
-def test_retranslation_does_not_finish_legacy_state_migration_early(tmp_path):
-    translator = object.__new__(NovelTranslator)
-    translator.resume = True
-    translator.state_path = tmp_path / "novel_state.json"
-    translator.translated_dir = tmp_path / "translated_novel"
-    translator.translated_dir.mkdir()
-    translator.glossary_manager = None
-    translator.state_path.write_text(
-        '{"current_unit_index": 2, "completed_units": [0, 1]}',
-        encoding="utf-8",
-    )
-
-    units = []
-    for index in range(2):
-        source = tmp_path / f"{index:03d}_chapter.txt"
-        source.write_text(f"原文{index}一\n原文{index}二", encoding="utf-8")
-        (translator.translated_dir / source.name).write_text(
-            f"译文{index}一\n译文{index}二", encoding="utf-8"
-        )
-        units.append(SimpleNamespace(
-            spine_index=index,
-            file_name=f"chapter-{index}",
-            text_path=source,
-            has_content=True,
-        ))
-
-    translator.invalidate_translation_validation(1)
-    translator.mark_translation_validated(1)
-    assert NovelState.load(
-        translator.state_path
-    ).validation_tracking_enabled is False
-
-    translator._validate_existing_translation = lambda unit: True
-    glossary_refreshes = []
-    translator._refresh_translation_glossary = (
-        lambda unit: glossary_refreshes.append(unit.spine_index)
-    )
-    translator._translate_chapter = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("legacy completed output must not be translated again")
-    )
-
-    summary = translator.translate_all(units)
-
-    assert glossary_refreshes == []
-    assert summary["unresolved"] == 0
-    migrated = NovelState.load(translator.state_path)
-    assert migrated.validation_tracking_enabled is True
-    assert migrated.validated_spine_indices == [0, 1]
+    assert NovelState.load(translator.state_path).validated_spine_indices == [3, 4]

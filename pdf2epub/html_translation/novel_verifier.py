@@ -199,11 +199,11 @@ def find_hallucination_boundary(
     Returns the last good line index (conservative: first line of last good window).
     """
     if len(translated_lines) < window_size:
-        return 0
+        return -1
 
     lo = 0
     hi = len(translated_lines) - window_size
-    last_good = 0
+    last_good = -1
 
     while lo <= hi:
         mid = (lo + hi) // 2
@@ -285,7 +285,19 @@ def verify_translation(
     window = min(5, n, len(src_lines))
 
     if window < 2:
-        # Too short to check meaningfully
+        # A one-line refusal is still semantically checkable. Treating every
+        # non-empty line as a valid prefix poisons the continuation history.
+        short_result = _check_alignment(
+            src_lines[:window],
+            tl_lines[:window],
+            llm_client,
+            model_configs,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+            hallucination_threshold=hallucination_threshold,
+        )
+        if short_result == "D":
+            return None, "retry"
         if n < len(src_lines) - LINE_COUNT_TOLERANCE:
             return "\n".join(tl_lines), "continue"
         return "\n".join(tl_lines), "complete"
@@ -372,6 +384,8 @@ def verify_translation(
         )
         truncated = tl_lines[:boundary + 1]
         logger.info(f"  Verifier: truncated to {len(truncated)} lines")
+        if not truncated:
+            return None, "retry"
         if len(truncated) < len(src_lines) - LINE_COUNT_TOLERANCE:
             return "\n".join(truncated), "continue"
         else:

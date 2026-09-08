@@ -6,7 +6,7 @@ Provides:
 - Short-term memory: previous chapter's glossary for continuity
 - Recall: exact string match of keys + aliases against chapter text
 - Extract: post-translation glossary generation via LLM (cache hit on same prefix)
-- Dedup: LLM-based pronoun/generic cleaning + duplicate merging with persistent state
+- Dedup: LLM-based duplicate merging with persistent state
 - Version history: tracks which chapter updated each entry
 
 Independent of any specific translation flow — can be reused by PDF/EPUB pipelines.
@@ -97,23 +97,6 @@ GLOSSARY_COMPRESS_PROMPT = """\
 
 {glossary_json}"""
 
-PRONOUN_IDENTIFY_PROMPT = """\
-以下是术语表中出现的所有别名（aliases）。请识别其中哪些是代词或泛称。
-
-判定标准：这个词本身是否是单独的通用词，不含任何专有成分？
-- "国王" → 泛称（任何国家都有国王）
-- "ヘタリア王国の王" → 不是泛称（含有专有名词）
-- "勇者" → 泛称
-- "炎の勇者" → 不是泛称（专属称号）
-- "田中先生" → 不是泛称（人名+敬称）
-- "先生" → 泛称
-
-只输出代词和泛称，其余不要列出。
-输出JSON数组：[{{"alias": "俺", "type": "pronoun"}}, {{"alias": "国王", "type": "generic_title"}}, ...]
-
-别名列表（格式：别名 ← 所属条目）：
-{aliases}"""
-
 DESC_COMPRESS_PROMPT = """\
 以下角色描述过长，请压缩到{max_chars}字以内，保留最重要的信息（性别、身份、与主角关系），去掉具体章节剧情细节。
 
@@ -126,16 +109,15 @@ DESC_COMPRESS_PROMPT = """\
 DESC_COMPRESS_THRESHOLD = 200
 
 DEDUP_PROMPT = """\
-以上是本章术语表提取结果。现在请对术语表进行去重和代词/泛称清理。
+以上是本章术语表提取结果。现在请对术语表进行去重。
 
-以下条目可能存在重复或包含非专属代词/泛称别名：
+以下条目可能存在重复：
 
 {grouped_entries}
 
 任务：
 1. 同一组中，如果实际上是同一个角色/实体，请合并为一个条目（选择最完整的key，另一个key变为alias）
-2. 对于标注了代词/泛称的alias，根据原文判断是否为该角色专属称呼。如果确实是该角色在本作中的专属称呼（例如全书只有这一个角色使用"俺"），请保留。只删除确实非专属的。倾向于保留——误保留的代价远小于误删除。
-3. 如果key是同一个角色的不同写法（如"穂"和"穗"），合并
+2. 如果key是同一个角色的不同写法（如"穂"和"穗"），合并
 
 输出处理后的JSON数组（和之前格式相同：key, zh_name, aliases, description）。只输出被修改过的条目。未修改的条目不要输出。如果没有任何修改，输出空数组[]。\
 {error_context}"""
@@ -165,7 +147,7 @@ class GlossaryManager:
             model_configs: Model configs for LLM calls.
             max_tokens: Max token budget for per-chapter glossary output.
             extract_retries: Max retries for glossary extraction.
-            dedup_retries: Max retries for dedup Call 2.
+            dedup_retries: Max retries for glossary deduplication.
         """
         self.output_dir = output_dir
         self.llm_client = llm_client
@@ -186,10 +168,6 @@ class GlossaryManager:
         # Dedup state — persisted across chapters
         self.dedup_state: Dict = {
             "confirmed_not_dup": [],   # list of [key1, key2] sorted pairs
-            "exclusive_aliases": {},   # {key: [aliases]} — confirmed exclusive
-            "removed_aliases": {},     # {key: [aliases]} — blacklist, never re-add
-            "known_pronouns": [],      # Call 1 results: confirmed pronoun/generic aliases
-            "checked_aliases": [],     # All aliases ever sent to Call 1 (pronoun + non-pronoun)
         }
 
     def load(self):
@@ -207,12 +185,22 @@ class GlossaryManager:
 
         if self.dedup_state_path.exists():
             try:
-                self.dedup_state = json.loads(self.dedup_state_path.read_text(encoding="utf-8"))
-                logger.info(
-                    f"Loaded dedup state: {len(self.dedup_state.get('confirmed_not_dup', []))} confirmed pairs, "
-                    f"{len(self.dedup_state.get('known_pronouns', []))} known pronouns"
+                stored_state = json.loads(
+                    self.dedup_state_path.read_text(encoding="utf-8")
                 )
-            except (json.JSONDecodeError, OSError) as e:
+                # Older files may contain keys from the removed pronoun and
+                # alias-filtering path. Ignore them while retaining the active
+                # duplicate-pair cache.
+                self.dedup_state = {
+                    "confirmed_not_dup": stored_state.get(
+                        "confirmed_not_dup", []
+                    ),
+                }
+                logger.info(
+                    "Loaded dedup state: "
+                    f"{len(self.dedup_state['confirmed_not_dup'])} confirmed pairs"
+                )
+            except (AttributeError, json.JSONDecodeError, OSError) as e:
                 logger.warning(f"Failed to load dedup state: {e}")
 
     def load_initial_glossary(self, path: Path):
@@ -271,19 +259,8 @@ class GlossaryManager:
         )
         self.prev_chapter_path.write_text(self.prev_chapter, encoding="utf-8")
 
-        # Serialize dedup_state (convert sets to lists for JSON)
         state_serializable = {
             "confirmed_not_dup": self.dedup_state.get("confirmed_not_dup", []),
-            "exclusive_aliases": {
-                k: sorted(v) if isinstance(v, set) else v
-                for k, v in self.dedup_state.get("exclusive_aliases", {}).items()
-            },
-            "removed_aliases": {
-                k: sorted(v) if isinstance(v, set) else v
-                for k, v in self.dedup_state.get("removed_aliases", {}).items()
-            },
-            "known_pronouns": sorted(set(self.dedup_state.get("known_pronouns", []))),
-            "checked_aliases": sorted(set(self.dedup_state.get("checked_aliases", []))),
         }
         self.dedup_state_path.write_text(
             json.dumps(state_serializable, ensure_ascii=False, indent=2),
@@ -393,39 +370,15 @@ class GlossaryManager:
             if isinstance(p, (list, tuple)) and len(p) == 2
         }
 
-    def _get_exclusive_aliases(self) -> Dict[str, Set[str]]:
-        """Get exclusive_aliases as {key: set(aliases)}."""
-        return {
-            k: set(v) if isinstance(v, list) else v
-            for k, v in self.dedup_state.get("exclusive_aliases", {}).items()
-        }
-
-    def _get_removed_aliases(self) -> Dict[str, Set[str]]:
-        """Get removed_aliases as {key: set(aliases)}."""
-        return {
-            k: set(v) if isinstance(v, list) else v
-            for k, v in self.dedup_state.get("removed_aliases", {}).items()
-        }
-
-    def _get_known_pronouns(self) -> Set[str]:
-        """Get known_pronouns as a set."""
-        return set(self.dedup_state.get("known_pronouns", []))
-
     def _dedup_entries(
         self,
         entries: List[Dict],
         chapter_id: str,
         extraction_prompt: str,
         extraction_response: str,
+        model_configs: Optional[List[Dict]] = None,
     ) -> List[Dict]:
-        """Dedup and clean entries via two LLM calls with persistent state.
-
-        Call 1 (lightweight): identify pronouns/generics from NEW aliases only.
-        Call 2 (cache-friendly): grouped entries → merge duplicates, remove non-exclusive aliases.
-
-        Uses dedup_state to skip already-resolved groups and cache pronoun knowledge.
-        Infers new state from Call 2 input/output diff.
-        """
+        """Merge duplicate entries, caching alias groups confirmed as distinct."""
         # Collect all alias ja keys from new entries + existing store
         all_ja_aliases = set()
         for entry in entries:
@@ -454,15 +407,6 @@ class GlossaryManager:
         # Find shared aliases (appear in 2+ entries)
         shared_aliases = {a: keys for a, keys in alias_to_keys.items() if len(keys) >= 2}
 
-        # NOTE: Call 1 (pronoun identification) and removed_aliases are disabled.
-        # Current LLM quality is high enough that extraction rarely includes pure pronouns.
-        # More importantly, removing shared aliases (like 母さん) from recall is counterproductive:
-        # it's better to recall multiple entries sharing an alias than to recall none.
-        # If future books show pronoun pollution in extraction, re-enable Call 1 here.
-        # See: PRONOUN_IDENTIFY_PROMPT, _get_known_pronouns(), _get_removed_aliases()
-        flagged_aliases = set()
-        pronoun_entries = {}
-
         # --- Filter shared alias groups using confirmed_not_dup ---
         confirmed_pairs = self._get_confirmed_pairs()
 
@@ -487,13 +431,14 @@ class GlossaryManager:
             logger.info(f"  Glossary dedup: no shared aliases to resolve for {chapter_id}")
             return entries
 
-        # --- Build grouped entries text for Call 2 ---
-        grouped_text = self._build_dedup_groups(entry_pool, filtered_shared, pronoun_entries, flagged_aliases)
+        # --- Build grouped entries text ---
+        grouped_text = self._build_dedup_groups(entry_pool, filtered_shared)
 
-        # --- Call 2: Dedup with retry ---
+        # --- Dedup with retry ---
         dedup_result = self._call_dedup_with_retry(
             extraction_prompt, extraction_response, grouped_text,
-            chapter_id, entry_pool, filtered_shared, pronoun_entries, flagged_aliases,
+            chapter_id, entry_pool, filtered_shared,
+            model_configs=model_configs,
         )
         if dedup_result is None:
             return entries  # All retries failed
@@ -506,7 +451,7 @@ class GlossaryManager:
         )
 
         # --- Infer state from diff ---
-        self._infer_dedup_state(filtered_shared, pronoun_entries, dedup_result, entry_pool)
+        self._infer_dedup_state(filtered_shared, dedup_result)
 
         if not dedup_result:
             # Empty result = no modifications. All entries in groups are confirmed as-is.
@@ -524,10 +469,9 @@ class GlossaryManager:
         chapter_id: str,
         entry_pool: Dict,
         shared_aliases: Dict,
-        pronoun_entries: Dict,
-        flagged_aliases: Set,
+        model_configs: Optional[List[Dict]] = None,
     ) -> Optional[List[Dict]]:
-        """Call 2 with retry on catastrophic failures."""
+        """Run glossary deduplication with retry on catastrophic failures."""
         error_context = ""
 
         for attempt in range(self.dedup_retries + 1):
@@ -552,7 +496,7 @@ class GlossaryManager:
                     ]
                 dedup_response = self.llm_client.generate(
                     prompt=messages,
-                    model_configs=self.model_configs,
+                    model_configs=model_configs or self.model_configs,
                     operation_name=f"Glossary dedup {chapter_id} (attempt {attempt + 1})",
                     enable_cache=True,
                 )
@@ -570,7 +514,9 @@ class GlossaryManager:
                 return None
 
             # Catastrophic checks
-            error = self._check_catastrophic(dedup_result, entry_pool, shared_aliases, pronoun_entries, flagged_aliases)
+            error = self._check_catastrophic(
+                dedup_result, entry_pool, shared_aliases
+            )
             if error:
                 logger.warning(f"  Glossary dedup catastrophic failure (attempt {attempt + 1}): {error}")
                 if attempt < self.dedup_retries:
@@ -589,8 +535,6 @@ class GlossaryManager:
         dedup_result: List[Dict],
         entry_pool: Dict,
         shared_aliases: Dict,
-        pronoun_entries: Dict,
-        flagged_aliases: Set,
     ) -> Optional[str]:
         """Check for catastrophic dedup failures. Returns error string or None."""
         if not dedup_result:
@@ -612,11 +556,9 @@ class GlossaryManager:
             if key not in all_pool_keys and key not in all_pool_aliases:
                 return f"输出了未知的key \"{key}\"，不在任何已有条目中"
 
-        # Check 2: for each shared alias group, the alias should still exist in at least
-        # one result entry (unless it was a flagged pronoun that got removed from all)
+        # Check 2: for each shared alias group, the alias should still exist in
+        # at least one result entry.
         for alias, keys in shared_aliases.items():
-            if alias in flagged_aliases:
-                continue  # OK for flagged aliases to be fully removed
             # Check if alias still exists in any entry (modified or original)
             alias_survives = False
             for key in keys:
@@ -629,18 +571,16 @@ class GlossaryManager:
                     alias_survives = True
                     break
             if not alias_survives:
-                return f"alias \"{alias}\" 从所有条目中消失了，但它不是代词/泛称"
+                return f"alias \"{alias}\" 从所有条目中消失了"
 
         return None
 
     def _infer_dedup_state(
         self,
         shared_aliases: Dict[str, set],
-        pronoun_entries: Dict[str, List[str]],
         dedup_result: List[Dict],
-        entry_pool: Dict,
     ):
-        """Infer confirmed_not_dup, exclusive_aliases, removed_aliases from Call 2 diff."""
+        """Infer confirmed-not-duplicate pairs from the dedup result."""
         dedup_by_key = {e["key"]: e for e in dedup_result if isinstance(e, dict) and "key" in e}
 
         # Collect all alias ja keys in dedup results (to detect absorbed entries)
@@ -650,8 +590,6 @@ class GlossaryManager:
                 all_result_aliases.update(_alias_ja_keys(e.get("aliases", [])))
 
         confirmed = self._get_confirmed_pairs()
-        exclusive = self._get_exclusive_aliases()
-        removed = self._get_removed_aliases()
 
         # 1. Infer confirmed_not_dup from shared alias groups
         for alias, keys in shared_aliases.items():
@@ -670,57 +608,27 @@ class GlossaryManager:
                 for j in range(i + 1, len(surviving_list)):
                     confirmed.add(_make_sorted_pair(surviving_list[i], surviving_list[j]))
 
-        # NOTE: exclusive/removed alias inference disabled (see comment in _dedup_entries)
-        # Kept for reference in case pronoun filtering is re-enabled for other books.
-
         # Save back
         self.dedup_state["confirmed_not_dup"] = sorted(
             [list(p) for p in confirmed], key=lambda x: (x[0], x[1])
         )
-        self.dedup_state["exclusive_aliases"] = {
-            k: sorted(v) for k, v in exclusive.items() if v
-        }
-        self.dedup_state["removed_aliases"] = {
-            k: sorted(v) for k, v in removed.items() if v
-        }
 
     def _build_dedup_groups(
         self,
         entry_pool: Dict[str, Dict],
         shared_aliases: Dict[str, set],
-        pronoun_entries: Dict[str, List[str]],
-        flagged_aliases: set,
     ) -> str:
         """Build the grouped entries text for the dedup prompt."""
         sections = []
-        covered_keys = set()  # track which entries are already in a group
 
-        # Group 1: entries sharing the same alias
+        # Entries sharing the same alias
         for alias, keys in sorted(shared_aliases.items()):
             lines = [f'alias为"{alias}"的:']
             for key in sorted(keys):
                 entry = entry_pool.get(key, {})
                 entry_json = json.dumps(entry, ensure_ascii=False)
-                note = ""
-                if alias in flagged_aliases:
-                    note = f"（备注：alias里有\"{alias}\"，如果非该角色专属则删除）"
-                lines.append(f"  {entry_json}{note}")
-                covered_keys.add(key)
+                lines.append(f"  {entry_json}")
             sections.append("\n".join(lines))
-
-        # Group 2: entries with pronoun aliases but not already covered by shared alias groups
-        pronoun_only = []
-        for key, flagged in sorted(pronoun_entries.items()):
-            if key in covered_keys:
-                continue
-            entry = entry_pool.get(key, {})
-            entry_json = json.dumps(entry, ensure_ascii=False)
-            flagged_str = "、".join(f'"{a}"' for a in flagged)
-            pronoun_only.append(f"  {entry_json}（备注：alias里有{flagged_str}，如果非该角色专属则删除）")
-            covered_keys.add(key)
-
-        if pronoun_only:
-            sections.append("alias不相同，但包含代词/泛称的:\n" + "\n".join(pronoun_only))
 
         return "\n\n".join(sections)
 
@@ -771,7 +679,11 @@ class GlossaryManager:
 
         return updated_entries
 
-    def _compress_descriptions(self, chapter_id: str):
+    def _compress_descriptions(
+        self,
+        chapter_id: str,
+        model_configs: Optional[List[Dict]] = None,
+    ):
         """Compress any store descriptions that exceed DESC_COMPRESS_THRESHOLD."""
         for key, entry in self.store.items():
             desc = entry.get("description", "")
@@ -786,7 +698,7 @@ class GlossaryManager:
                         zh_name=zh_name,
                         description=desc,
                     ),
-                    model_configs=self.model_configs,
+                    model_configs=model_configs or self.model_configs,
                     operation_name=f"Glossary compress desc {key} ({chapter_id})",
                 )
                 compressed = compressed.strip()
@@ -799,6 +711,7 @@ class GlossaryManager:
     def extract_and_update(
         self, source_text: str, translated_text: str, chapter_id: str,
         translation_system_prompt: str = None,
+        model_configs: Optional[List[Dict]] = None,
     ) -> str:
         """Generate glossary from completed translation, update store.
 
@@ -851,7 +764,7 @@ class GlossaryManager:
                 translated_text=translated_text,
             )
 
-        # For dedup Call 2 cache sharing, keep the full prompt
+        # Keep the full prompt so the subsequent dedup request can share cache.
         extraction_prompt_for_dedup = prompt
 
         # Extraction with retry
@@ -860,7 +773,7 @@ class GlossaryManager:
             try:
                 response = self.llm_client.generate(
                     prompt=prompt,
-                    model_configs=self.model_configs,
+                    model_configs=model_configs or self.model_configs,
                     operation_name=f"Glossary extract {chapter_id} (attempt {attempt + 1})",
                     enable_cache=True,
                 )
@@ -881,12 +794,17 @@ class GlossaryManager:
             logger.warning(f"Glossary extraction failed after {self.extract_retries + 1} attempts for {chapter_id}")
             return ""
 
-        # Dedup: LLM-based pronoun cleaning + duplicate merging (skip if no entries)
+        # Dedup shared aliases and merge duplicate entries.
         if entries:
-            entries = self._dedup_entries(entries, chapter_id, extraction_prompt_for_dedup, response)
+            entries = self._dedup_entries(
+                entries,
+                chapter_id,
+                extraction_prompt_for_dedup,
+                response,
+                model_configs=model_configs,
+            )
 
         # Update store
-        # NOTE: removed_aliases blacklist disabled (see comment in _dedup_entries)
         now = datetime.now(timezone.utc).isoformat()
         for entry in entries:
             if not isinstance(entry, dict):
@@ -945,7 +863,7 @@ class GlossaryManager:
                 }
 
         # Compress oversized descriptions
-        self._compress_descriptions(chapter_id)
+        self._compress_descriptions(chapter_id, model_configs=model_configs)
 
         # Build prev_chapter summary, bounded by max_tokens
         chapter_lines = []

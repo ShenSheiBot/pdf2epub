@@ -1,11 +1,6 @@
-"""
-Novel Translator v4: Long-context translation with deterministic verification.
+"""Long-context novel translation with deterministic recovery stages."""
 
-Translates chapters using Sonnet with token budget streaming. Deterministic
-verifier checks line count alignment and detects hallucination. When initial
-translation is incomplete, falls back to chunked_translator for remaining lines.
-"""
-
+import os
 import re
 import json
 import time
@@ -23,7 +18,7 @@ logger = logging.getLogger(__name__)
 # Maximum input tokens before fail-fast (user should split the chapter)
 MAX_CHAPTER_TOKENS = 50_000
 
-# Output token budget per chunk — Haiku's attention degrades above ~7500 tokens
+# Output token budget per streaming request.
 CHUNK_OUTPUT_TOKEN_BUDGET = 20000
 
 IMAGE_RE = re.compile(r'\[Image:\s*[^\]]+\]')
@@ -78,34 +73,41 @@ class NovelState:
     def __init__(
         self,
         current_unit_index: int = 0,
-        completed_units: List[int] = None,
         validated_spine_indices: List[int] = None,
         recovery_exemplar_spine_indices: List[int] = None,
-        recovery_attempted_states: List[Tuple[int, Tuple[int, ...]]] = None,
-        validation_tracking_enabled: bool = True,
+        model_recovery_stages: Optional[dict] = None,
+        success_origins: Optional[dict] = None,
+        legacy_primary_recovery_stages: Optional[dict] = None,
     ):
         self.current_unit_index = current_unit_index
-        self.completed_units = completed_units or []
         self.validated_spine_indices = validated_spine_indices or []
         self.recovery_exemplar_spine_indices = (
             recovery_exemplar_spine_indices or []
         )
-        self.recovery_attempted_states = recovery_attempted_states or []
-        self.validation_tracking_enabled = validation_tracking_enabled
+        self.model_recovery_stages = model_recovery_stages or {}
+        self.success_origins = success_origins or {}
+        self.legacy_primary_recovery_stages = legacy_primary_recovery_stages or {}
 
     def save(self, path: Path):
         payload = json.dumps({
             "current_unit_index": self.current_unit_index,
-            "completed_units": self.completed_units,
             "validated_spine_indices": self.validated_spine_indices,
             "recovery_exemplar_spine_indices": (
                 self.recovery_exemplar_spine_indices
             ),
-            "recovery_attempted_states": [
-                [target, list(references)]
-                for target, references in self.recovery_attempted_states
+            "model_recovery_stages": [
+                [target, provider, model, stage]
+                for (target, provider, model), stage in sorted(
+                    self.model_recovery_stages.items()
+                )
             ],
-            "validation_tracking_enabled": self.validation_tracking_enabled,
+            "success_origins": [
+                [target, provider, model, stage]
+                for target, (provider, model, stage) in sorted(
+                    self.success_origins.items()
+                )
+            ],
+            "recovery_state_version": 3,
         }, ensure_ascii=False, indent=2)
         temporary_path = path.with_suffix(path.suffix + ".tmp")
         temporary_path.write_text(payload, encoding="utf-8")
@@ -114,22 +116,52 @@ class NovelState:
     @classmethod
     def load(cls, path: Path) -> "NovelState":
         data = json.loads(path.read_text(encoding="utf-8"))
+        if "primary_recovery_stages" in data:
+            legacy_primary_recovery_stages = {
+                int(item[0]): int(item[1])
+                for item in data.get("primary_recovery_stages", [])
+                if isinstance(item, list) and len(item) == 2
+            }
+        else:
+            # One-way migration from the old exemplar-combination state. The
+            # old implementation could record unbounded replacement sets; only
+            # the highest completed stage remains meaningful.
+            legacy_primary_recovery_stages = {}
+            for item in data.get("recovery_attempted_states", []):
+                if not isinstance(item, list) or len(item) != 2:
+                    continue
+                target, references = item
+                stage = min(2, len(references))
+                legacy_primary_recovery_stages[int(target)] = max(
+                    stage,
+                    legacy_primary_recovery_stages.get(int(target), 0),
+                )
+        model_recovery_stages = {
+            (int(item[0]), item[1], item[2]): int(item[3])
+            for item in data.get("model_recovery_stages", [])
+            if isinstance(item, list) and len(item) == 4
+        }
+        for item in data.get("fallback_attempted_states", []):
+            if not isinstance(item, list) or len(item) != 3:
+                continue
+            target, provider, model = item
+            model_recovery_stages[(int(target), provider, model)] = 2
+        success_origins = {
+            int(item[0]): (item[1], item[2], int(item[3]))
+            for item in data.get("success_origins", [])
+            if isinstance(item, list) and len(item) == 4
+        }
         return cls(
             current_unit_index=data.get("current_unit_index", 0),
-            completed_units=data.get("completed_units", []),
             validated_spine_indices=data.get("validated_spine_indices", []),
-            recovery_exemplar_spine_indices=data.get(
-                "recovery_exemplar_spine_indices", []
+            recovery_exemplar_spine_indices=(
+                data.get("recovery_exemplar_spine_indices", [])
+                if data.get("recovery_state_version", 0) >= 3
+                else []
             ),
-            recovery_attempted_states=[
-                (item[0], tuple(item[1]))
-                for item in data.get("recovery_attempted_states", [])
-                if isinstance(item, list) and len(item) == 2
-            ],
-            validation_tracking_enabled=data.get(
-                "validation_tracking_enabled",
-                "validated_spine_indices" in data,
-            ),
+            model_recovery_stages=model_recovery_stages,
+            success_origins=success_origins,
+            legacy_primary_recovery_stages=legacy_primary_recovery_stages,
         )
 
 
@@ -251,27 +283,49 @@ class NovelTranslator:
         return self._llm_client
 
     def _get_model_configs(self):
-        if self._model_configs is None:
-            translation_config = self.config.get("translation", {})
+        if getattr(self, "_model_configs", None) is None:
+            translation_config = getattr(self, "config", {}).get("translation", {})
             self._model_configs = translation_config.get("models", [
                 {"provider": "anthropic", "model": "claude-haiku-4-5-20251001"}
             ])
         return self._model_configs
 
-    # NOTE: _get_agent_model removed — agent-based verification replaced by
-    # deterministic verifier (novel_verifier.py). Config "novel.agent_model" no longer used.
+    def _get_body_model_configs(self) -> List[dict]:
+        """Return the ordered unique online body-model chain."""
+        online = [
+            model
+            for model in self._get_model_configs()
+            if model.get("mode") != "batch"
+        ]
+        if not online:
+            return []
 
-    def _get_anthropic_client(self):
+        seen = set()
+        models = []
+        for model in online:
+            identity = (model.get("provider"), model.get("model"))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            models.append(model)
+        return models
+
+    def _get_anthropic_client(self, provider_name: str = "anthropic"):
         """Get the raw Anthropic client for streaming calls."""
-        if not hasattr(self, '_anthropic_client') or self._anthropic_client is None:
+        if not hasattr(self, "_anthropic_clients"):
+            self._anthropic_clients = {}
+        if provider_name not in self._anthropic_clients:
             from ..utils.network_utils import AnthropicClient
             providers = self.config.get("credentials", {}).get("providers", {})
-            anthropic_cfg = providers.get("anthropic", {})
-            self._anthropic_client = AnthropicClient(
-                api_key=anthropic_cfg.get("api_key", ""),
+            anthropic_cfg = providers.get(provider_name, {})
+            api_key = anthropic_cfg.get("api_key", "")
+            if anthropic_cfg.get("api_key_env"):
+                api_key = os.environ.get(anthropic_cfg["api_key_env"], "")
+            self._anthropic_clients[provider_name] = AnthropicClient(
+                api_key=api_key,
                 base_url=anthropic_cfg.get("base_url"),
             )
-        return self._anthropic_client
+        return self._anthropic_clients[provider_name]
 
     def _count_tokens(self, text: str) -> int:
         return len(self.tokenizer.encode(text))
@@ -282,20 +336,15 @@ class NovelTranslator:
         system_text: str,
         max_output_tokens: int,
         operation_name: str,
+        model_config: dict,
     ) -> str:
         """Stream from Anthropic, stop when output reaches token budget.
 
         After hitting the budget, continues streaming until the next newline
         to avoid cutting a line in half.
         """
-        client = self._get_anthropic_client()
-        model_configs = self._get_model_configs()
-        # Find the anthropic model from config, or fall back to sonnet
-        anthropic_config = next(
-            (m for m in model_configs if m.get("provider", "") == "anthropic"),
-            None,
-        )
-        model = anthropic_config.get("model") if anthropic_config else "claude-sonnet-4-6"
+        client = self._get_anthropic_client(model_config["provider"])
+        model = model_config["model"]
 
         # Use cache_control on system prompt and first user message
         # so source text is cached across continuation rounds
@@ -446,7 +495,7 @@ class NovelTranslator:
             _write_trace({
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "operation": operation_name,
-                "provider": "anthropic",
+                "provider": model_config["provider"],
                 "model": model,
                 "duration_ms": int((_time.monotonic() - _trace_start) * 1000),
                 "input_tokens": _usage.get("input_tokens", 0),
@@ -461,6 +510,44 @@ class NovelTranslator:
                 "error": _trace_error,
                 "partial_response_length": len(response_text) if _trace_error else 0,
             })
+
+    def _generate_with_model_config(
+        self,
+        messages: list,
+        system_text: str,
+        model_config: dict,
+        operation_name: str,
+    ) -> str:
+        """Generate one body response through one explicitly selected model."""
+        provider_config = (
+            getattr(self, "config", {}).get("credentials", {})
+            .get("providers", {})
+            .get(model_config["provider"], {})
+        )
+        provider_type = provider_config.get("type")
+        if provider_type == "anthropic" or model_config["provider"] == "anthropic":
+            return self._stream_with_token_cutoff(
+                messages=messages,
+                system_text=system_text,
+                max_output_tokens=CHUNK_OUTPUT_TOKEN_BUDGET,
+                operation_name=operation_name,
+                model_config=model_config,
+            )
+
+        from ..utils.llm_client import LLMGenerateConfig
+
+        prompt = [
+            {"role": "system", "content": system_text},
+            *messages,
+        ]
+        result = self._get_llm_client().generate_content_stream(
+            provider=model_config["provider"],
+            model=model_config["model"],
+            contents=prompt,
+            config=LLMGenerateConfig(temperature=0.1, max_tokens=64000),
+            operation_name=operation_name,
+        )
+        return "\n".join(line for line in result.splitlines() if line.strip())
 
     # ─── Main Loop ───
 
@@ -495,17 +582,23 @@ class NovelTranslator:
         state = NovelState.load(self.state_path)
         validated = set(state.validated_spine_indices)
         validated.discard(spine_index)
+        was_recovery_exemplar = (
+            spine_index in state.recovery_exemplar_spine_indices
+        )
         state.validated_spine_indices = sorted(validated)
         state.recovery_exemplar_spine_indices = [
             reference
             for reference in state.recovery_exemplar_spine_indices
             if reference != spine_index
         ]
-        state.recovery_attempted_states = [
-            (target, references)
-            for target, references in state.recovery_attempted_states
-            if target != spine_index and spine_index not in references
-        ]
+        state.model_recovery_stages = {
+            key: stage
+            for key, stage in state.model_recovery_stages.items()
+            if key[0] != spine_index
+            and not (was_recovery_exemplar and key[0] not in validated)
+        }
+        state.legacy_primary_recovery_stages.pop(spine_index, None)
+        state.success_origins.pop(spine_index, None)
         state.save(self.state_path)
 
     def mark_translation_validated(self, spine_index: int) -> None:
@@ -559,13 +652,32 @@ class NovelTranslator:
             logger.info(f"Validated and repaired existing {unit.text_path.name}")
         return True
 
-    def _select_longest_exemplars(
+    def _select_recovery_exemplars(
         self,
         units: List[NovelUnit],
         validated_spine_indices: set,
         excluded_spine_indices: set,
+        success_origins: Optional[dict] = None,
         limit: int = 2,
     ) -> List[Tuple[NovelUnit, Tuple[str, str]]]:
+        """Choose fixed recovery examples, preferring proven hard chapters."""
+        success_origins = success_origins or {}
+        body_models = self._get_body_model_configs()
+        primary_identity = (
+            (body_models[0]["provider"], body_models[0]["model"])
+            if body_models
+            else (None, None)
+        )
+        fallback_recovered = {
+            target
+            for target, (provider, model, _stage) in success_origins.items()
+            if (provider, model) != primary_identity
+        }
+        primary_recovered = {
+            target
+            for target, (provider, model, stage) in success_origins.items()
+            if (provider, model) == primary_identity and stage > 0
+        }
         candidates = []
         for unit in units:
             if unit.spine_index not in validated_spine_indices:
@@ -576,12 +688,23 @@ class NovelTranslator:
             if pair is None:
                 continue
             source_lines = len([line for line in pair[0].splitlines() if line.strip()])
-            candidates.append((source_lines, len(pair[0]), unit, pair))
+            candidates.append((
+                unit.spine_index in fallback_recovered,
+                unit.spine_index in primary_recovered,
+                source_lines,
+                len(pair[0]),
+                unit,
+                pair,
+            ))
 
-        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return [(unit, pair) for _, _, unit, pair in candidates[:limit]]
+        candidates.sort(key=lambda item: item[:4], reverse=True)
+        return [(unit, pair) for *_, unit, pair in candidates[:limit]]
 
-    def _refresh_translation_glossary(self, unit: NovelUnit):
+    def _refresh_translation_glossary(
+        self,
+        unit: NovelUnit,
+        model_configs: Optional[List[dict]] = None,
+    ):
         if not self.glossary_manager or not unit.text_path:
             return
 
@@ -603,490 +726,415 @@ class NovelTranslator:
             translated,
             unit.text_path.stem,
             translation_system_prompt=system_prompt,
+            model_configs=model_configs,
         )
 
-    def _retry_failed_greedily(
+    def _recover_failed_with_model_stages(
         self,
         failed_units: List[NovelUnit],
         all_units: List[NovelUnit],
         validated_spine_indices: set,
-        seed: Optional[List[Tuple[NovelUnit, Tuple[str, str]]]] = None,
-        attempted_pairs: Optional[set] = None,
+        model_recovery_stages: dict,
+        success_origins: dict,
+        references: Optional[List[Tuple[NovelUnit, Tuple[str, str]]]] = None,
         progress_callback=None,
     ) -> dict:
-        """Retry failures with a cache-stable, failure-driven exemplar set.
-
-        Start with one exemplar.  A failure expands it to two; a later failure
-        replaces only the second exemplar.  Successful translations become
-        replacement candidates but never change the active prefix by themselves.
-        """
+        """Advance each chapter monotonically through provider/example stages."""
+        models = self._get_body_model_configs()
         remaining = list(dict.fromkeys(unit.spine_index for unit in failed_units))
         units_by_spine = {unit.spine_index: unit for unit in failed_units}
         failed_spines = set(remaining)
         validated_spine_indices.difference_update(failed_spines)
-        references = seed or self._select_longest_exemplars(
-            all_units,
-            validated_spine_indices,
-            failed_spines,
-            limit=1,
-        )
-        if not references:
-            logger.warning("Greedy retry skipped: no complete translation exemplar")
+        if not models:
             return {
                 "attempts": 0,
                 "recovered": 0,
                 "remaining": remaining,
                 "reference_spine_indices": [],
+                "recovered_by_model": {},
             }
 
-        if attempted_pairs is None:
-            attempted_pairs = set()
-        attempts = 0
-        recovered = 0
+        fixed_references = []
+        for reference in references or []:
+            if (
+                reference[0].spine_index in validated_spine_indices
+                and reference[0].spine_index not in failed_spines
+                and self._translation_pair(reference[0]) is not None
+            ):
+                fixed_references.append(reference)
+        selected_ids = {unit.spine_index for unit, _ in fixed_references}
+        fixed_references.extend(self._select_recovery_exemplars(
+            all_units,
+            validated_spine_indices,
+            failed_spines | selected_ids,
+            success_origins=success_origins,
+            limit=max(0, 2 - len(fixed_references)),
+        ))
+        fixed_references = fixed_references[:2]
 
         def persist_progress():
             if progress_callback is not None:
                 progress_callback(
-                    [unit.spine_index for unit, _ in references],
-                    attempted_pairs,
+                    [unit.spine_index for unit, _ in fixed_references],
+                    model_recovery_stages,
+                    success_origins,
                     validated_spine_indices,
                 )
 
         persist_progress()
+        attempts = 0
+        recovered = 0
+        recovered_by_model = {}
 
-        logger.info("Greedy retry seeds: " + ", ".join(
-            f"{unit.text_path.name} "
-            f"({len([line for line in pair[0].splitlines() if line.strip()])} lines)"
-            for unit, pair in references
-        ))
+        for spine_index in remaining:
+            unit = units_by_spine[spine_index]
+            recovered_unit = False
 
-        latest_success = None
+            for model_index, model_config in enumerate(models):
+                identity = (model_config["provider"], model_config["model"])
+                available_stages = [(0, [])]
+                if fixed_references:
+                    available_stages.append((1, fixed_references[:1]))
+                if len(fixed_references) == 2:
+                    available_stages.append((2, fixed_references))
+                highest_stage = available_stages[-1][0]
 
-        def advance_references(target_spine_index):
-            nonlocal references, latest_success
-
-            candidates = self._select_longest_exemplars(
-                all_units,
-                validated_spine_indices,
-                {target_spine_index},
-                limit=len(all_units),
-            )
-            if latest_success is not None:
-                candidates = [latest_success] + [
-                    candidate
-                    for candidate in candidates
-                    if candidate[0].spine_index != latest_success[0].spine_index
-                ]
-
-            current_ids = tuple(unit.spine_index for unit, _ in references)
-            for candidate in candidates:
-                candidate_id = candidate[0].spine_index
-                if candidate_id in current_ids:
-                    continue
-                if len(references) == 1:
-                    proposed = references + [candidate]
-                else:
-                    # Preserve the first exemplar so the longest possible
-                    # request prefix remains cacheable across replacements.
-                    proposed = [references[0], candidate]
-                proposed_ids = tuple(unit.spine_index for unit, _ in proposed)
-                state_key = (target_spine_index, proposed_ids)
-                if state_key in attempted_pairs:
-                    continue
-                references = proposed
-                latest_success = None
-                persist_progress()
-                logger.info(
-                    "Greedy retry changed seeds after failure: "
-                    + ", ".join(
-                        reference.text_path.name for reference, _ in references
-                    )
-                )
-                return True
-            return False
-
-        while remaining:
-            next_remaining = []
-            progressed = False
-
-            for spine_index in remaining:
-                unit = units_by_spine[spine_index]
-                pair = None
-                requests_this_visit = 0
-                while requests_this_visit < 2:
-                    state_key = (
+                if model_index > 0:
+                    previous = models[model_index - 1]
+                    previous_key = (
                         spine_index,
-                        tuple(
-                            reference.spine_index for reference, _ in references
-                        ),
+                        previous["provider"],
+                        previous["model"],
                     )
-                    if state_key in attempted_pairs:
-                        # The ordinary sequential pass may already have tried
-                        # this exact prefix.  Treat that as the triggering
-                        # failure and move directly to the next prefix.
-                        if advance_references(spine_index):
-                            continue
+                    if model_recovery_stages.get(previous_key, -1) < highest_stage:
                         break
-                    attempts += 1
-                    requests_this_visit += 1
+
+                for stage, stage_references in available_stages:
+                    state_key = (spine_index, *identity)
+                    if model_recovery_stages.get(state_key, -1) >= stage:
+                        continue
 
                     logger.info(
-                        f"Greedy retry {unit.text_path.name} using "
-                        + ", ".join(
-                            reference.text_path.name
-                            for reference, _ in references
-                        )
+                        "Recovery %s/%s stage %s for %s",
+                        identity[0],
+                        identity[1],
+                        stage,
+                        unit.text_path.name,
                     )
                     if self.glossary_manager:
-                        self.glossary_manager.rollback_chapter(
-                            unit.text_path.stem
-                        )
+                        self.glossary_manager.rollback_chapter(unit.text_path.stem)
 
+                    attempts += 1
+                    destination = self.translated_dir / unit.text_path.name
+                    existing_translation = (
+                        destination.read_text(encoding="utf-8")
+                        if destination.exists()
+                        else None
+                    )
                     failed = self._translate_chapter(
                         unit,
-                        exemplar=[reference_pair for _, reference_pair in references],
-                        max_attempts=1,
-                        extract_glossary=False,
+                        existing_translation=existing_translation,
+                        exemplar=(
+                            [pair for _, pair in stage_references]
+                            if stage_references
+                            else None
+                        ),
+                        model_config=model_config,
+                        save_best_effort=False,
                     )
-                    # A provider error or interruption is not evidence that
-                    # this exemplar set failed.  Persist the pair only after
-                    # the request returned and validation reached a verdict.
-                    attempted_pairs.add(state_key)
+                    # Provider exceptions do not reach this point and therefore
+                    # do not advance the persistent stage.
+                    model_recovery_stages[state_key] = stage
                     persist_progress()
-                    pair = (
-                        None
-                        if failed
-                        else self._translation_pair(unit)
-                    )
-                    if pair is not None:
-                        break
-                    if advance_references(spine_index):
+
+                    pair = None if failed else self._translation_pair(unit)
+                    if pair is None:
                         continue
+
+                    validated_spine_indices.add(spine_index)
+                    success_origins[spine_index] = (*identity, stage)
+                    recovered += 1
+                    recovered_unit = True
+                    model_name = f"{identity[0]}/{identity[1]}"
+                    recovered_by_model[model_name] = (
+                        recovered_by_model.get(model_name, 0) + 1
+                    )
+                    persist_progress()
+
+                    try:
+                        self._refresh_translation_glossary(
+                            unit,
+                            model_configs=[model_config],
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Glossary refresh failed after validated recovery "
+                            "for %s: %s",
+                            unit.text_path.name,
+                            exc,
+                        )
                     break
 
-                if pair is None:
-                    # A failed retry changes the cache prefix for subsequent
-                    # chapters, but this target waits for the next pass.
-                    advance_references(spine_index)
-                    next_remaining.append(spine_index)
-                    continue
+                if recovered_unit:
+                    break
 
-                self._refresh_translation_glossary(unit)
-                validated_spine_indices.add(spine_index)
-                persist_progress()
-                recovered += 1
-                progressed = True
-                latest_success = (unit, pair)
-                logger.info(
-                    f"Greedy retry recovered {unit.text_path.name}; "
-                    "keeping the successful exemplar set unchanged"
-                )
+                # A provider cannot be left before its highest available stage.
+                state_key = (spine_index, *identity)
+                if model_recovery_stages.get(state_key, -1) < highest_stage:
+                    break
 
-            remaining = next_remaining
-            # Without a new success there is no new evidence to propagate.
-            # Do not cycle through old exemplars merely because alternatives
-            # remain available.
-            if not progressed:
-                break
-
+        unresolved = [
+            spine_index
+            for spine_index in remaining
+            if spine_index not in validated_spine_indices
+        ]
         return {
             "attempts": attempts,
             "recovered": recovered,
-            "remaining": remaining,
+            "remaining": unresolved,
             "reference_spine_indices": [
-                reference.spine_index for reference, _ in references
+                unit.spine_index for unit, _ in fixed_references
             ],
+            "recovered_by_model": recovered_by_model,
         }
 
     def translate_all(self, units: List[NovelUnit]) -> dict:
-        """Translate all units sequentially."""
+        """Translate the initial pass, then run one monotonic recovery state machine."""
         if self.resume and self.state_path.exists():
             state = NovelState.load(self.state_path)
-            logger.info(f"Resuming from unit {state.current_unit_index}")
+            logger.info("Resuming from unit %s", state.current_unit_index)
         else:
             state = NovelState()
 
         start_time = time.time()
+        models = self._get_body_model_configs()
+        if not models:
+            raise ValueError("translate-novel requires at least one online translation model")
+        primary_model = models[0]
+        primary_identity = (primary_model["provider"], primary_model["model"])
+
+        model_recovery_stages = dict(state.model_recovery_stages)
+        for spine_index, stage in state.legacy_primary_recovery_stages.items():
+            key = (spine_index, *primary_identity)
+            model_recovery_stages[key] = max(
+                stage,
+                model_recovery_stages.get(key, -1),
+            )
+            if spine_index in state.validated_spine_indices:
+                state.success_origins.setdefault(
+                    spine_index,
+                    (*primary_identity, stage),
+                )
+        state.legacy_primary_recovery_stages = {}
+        success_origins = dict(state.success_origins)
+        validated_spine_indices = set(state.validated_spine_indices)
+        failed_units = []
         translated_count = 0
         skipped_count = 0
         hallucinated_count = 0
-        failed_units = []
-        greedy_attempts = 0
-        greedy_recovered = 0
-        greedy_attempted_pairs = set(state.recovery_attempted_states)
-        validated_spine_indices = set(state.validated_spine_indices)
-        # Legacy state files predate validation tracking; their completed units
-        # already ran the old glossary path.  Revalidate their text once without
-        # paying to extract every glossary entry again during migration.
-        recover_glossary_for_unvalidated = state.validation_tracking_enabled
+        recovery_attempts = 0
+        recovery_recovered = 0
+        recovered_by_model = {}
         active_references = []
-        resume_greedy_only = False
+        units_by_spine = {unit.spine_index: unit for unit in units}
 
-        # If the first pass already reached the end, an interrupted greedy phase
-        # can be reconstructed from the ordinary output files.  Only outputs
-        # which pass the live verifier are retained as recovery exemplars;
-        # everything else goes straight back to greedy retry.
-        if self.resume and state.current_unit_index >= len(units):
-            failed_units = []
-            for unit in units:
-                if not unit.has_content or not unit.text_path:
-                    continue
+        def persist_state():
+            state.model_recovery_stages = dict(model_recovery_stages)
+            state.success_origins = dict(success_origins)
+            state.validated_spine_indices = sorted(validated_spine_indices)
+            state.save(self.state_path)
+
+        if state.recovery_exemplar_spine_indices:
+            for reference_spine in state.recovery_exemplar_spine_indices:
+                reference_unit = units_by_spine.get(reference_spine)
                 if (
-                    unit.spine_index in validated_spine_indices
-                    and self._translation_pair(unit) is not None
+                    reference_unit is None
+                    or reference_spine not in validated_spine_indices
                 ):
                     continue
-                if self._validate_existing_translation(unit):
-                    if recover_glossary_for_unvalidated:
-                        self._refresh_translation_glossary(unit)
-                    validated_spine_indices.add(unit.spine_index)
-                    continue
-                validated_spine_indices.discard(unit.spine_index)
-                failed_units.append(unit)
-            state.validated_spine_indices = sorted(validated_spine_indices)
-            state.validation_tracking_enabled = True
-            state.save(self.state_path)
-            if failed_units:
-                resume_greedy_only = True
-                skipped_count = len(units)
-                hallucinated_count = len(failed_units)
-                logger.info(
-                    "First pass already complete; resuming greedy retry for "
-                    f"{len(failed_units)} incomplete units"
-                )
+                reference_pair = self._translation_pair(reference_unit)
+                if reference_pair is not None:
+                    active_references.append((reference_unit, reference_pair))
 
         _prev_sigterm = signal.getsignal(signal.SIGTERM)
 
         def _sigterm_handler(signum, frame):
             logger.warning("SIGTERM received — saving state")
-            state.save(self.state_path)
+            persist_state()
             if self.glossary_manager:
                 self.glossary_manager.save()
             raise SystemExit(128 + signum)
 
-        units_by_spine = {unit.spine_index: unit for unit in units}
-
-        if state.recovery_exemplar_spine_indices:
-            for reference_spine in state.recovery_exemplar_spine_indices:
-                if reference_spine not in validated_spine_indices:
-                    continue
-                reference_unit = units_by_spine.get(reference_spine)
-                if reference_unit is None:
-                    continue
-                reference_pair = self._translation_pair(reference_unit)
-                if reference_pair is not None:
-                    active_references.append((reference_unit, reference_pair))
-            if active_references:
-                logger.info(
-                    "Restored recovery exemplar set: "
-                    + ", ".join(
-                        reference.text_path.name
-                        for reference, _ in active_references
-                    )
-                )
-
-        def _run_greedy(queue, available_units, seed=None):
-            nonlocal greedy_attempts, greedy_recovered, active_references
-
-            def persist_recovery_progress(
-                reference_spines,
-                attempted_pairs,
-                validated_spines,
-            ):
-                state.recovery_exemplar_spine_indices = list(reference_spines)
-                state.recovery_attempted_states = sorted(
-                    attempted_pairs,
-                    key=lambda item: (item[0], item[1]),
-                )
-                state.validated_spine_indices = sorted(validated_spines)
-                state.save(self.state_path)
-
-            result = self._retry_failed_greedily(
-                queue,
-                available_units,
-                validated_spine_indices,
-                seed=seed,
-                attempted_pairs=greedy_attempted_pairs,
-                progress_callback=persist_recovery_progress,
+        def mark_initial_failure(unit):
+            nonlocal hallucinated_count
+            validated_spine_indices.discard(unit.spine_index)
+            success_origins.pop(unit.spine_index, None)
+            key = (unit.spine_index, *primary_identity)
+            model_recovery_stages[key] = max(
+                0,
+                model_recovery_stages.get(key, -1),
             )
-            greedy_attempts += result["attempts"]
-            greedy_recovered += result["recovered"]
+            if all(
+                failed.spine_index != unit.spine_index
+                for failed in failed_units
+            ):
+                failed_units.append(unit)
+            hallucinated_count += 1
 
-            reference_spines = result["reference_spine_indices"]
-            loaded_references = []
-            for reference_spine in reference_spines:
-                reference_unit = units_by_spine[reference_spine]
-                if reference_spine not in validated_spine_indices:
-                    continue
-                reference_pair = self._translation_pair(reference_unit)
-                if reference_pair is not None:
-                    loaded_references.append((reference_unit, reference_pair))
-            if loaded_references:
-                active_references = loaded_references[-2:]
-
-            remaining = set(result["remaining"])
-            return [unit for unit in queue if unit.spine_index in remaining]
+        def accept_initial_success(unit):
+            validated_spine_indices.add(unit.spine_index)
+            success_origins[unit.spine_index] = (*primary_identity, 0)
+            persist_state()
+            try:
+                self._refresh_translation_glossary(
+                    unit,
+                    model_configs=[primary_model],
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Glossary refresh failed after validated initial translation "
+                    "for %s: %s",
+                    unit.text_path.name,
+                    exc,
+                )
 
         signal.signal(signal.SIGTERM, _sigterm_handler)
-
         try:
-            for idx, unit in enumerate(units):
-                if resume_greedy_only:
-                    continue
-
-                persisted_valid_pair = (
-                    self.resume
-                    and unit.spine_index in validated_spine_indices
-                    and self._translation_pair(unit) is not None
-                )
-                if persisted_valid_pair:
-                    if idx not in state.completed_units:
-                        state.completed_units.append(idx)
-                    state.current_unit_index = max(
-                        state.current_unit_index,
-                        idx + 1,
-                    )
-                    state.save(self.state_path)
-                    skipped_count += 1
-                    continue
-
-                already_completed = (
-                    idx < state.current_unit_index
-                    or idx in state.completed_units
-                )
-                existing_translation = None
-                if already_completed:
-                    if self.resume and unit.has_content and unit.text_path:
-                        dest = self.translated_dir / unit.text_path.name
-                        if self._validate_existing_translation(unit):
-                            if recover_glossary_for_unvalidated:
-                                self._refresh_translation_glossary(unit)
-                            validated_spine_indices.add(unit.spine_index)
-                            state.validated_spine_indices = sorted(
-                                validated_spine_indices
+            initial_pass_complete = (
+                self.resume and state.current_unit_index >= len(units)
+            )
+            if initial_pass_complete:
+                skipped_count = len(units)
+                for unit in units:
+                    if not unit.has_content or not unit.text_path:
+                        continue
+                    if (
+                        unit.spine_index in validated_spine_indices
+                        and self._translation_pair(unit) is not None
+                    ):
+                        continue
+                    if any(
+                        target == unit.spine_index
+                        for target, _provider, _model in model_recovery_stages
+                    ):
+                        # Recovery itself validates/sanitizes the on-disk
+                        # prefix with the selected stage model. Do not spend a
+                        # primary-model verifier call before resuming it.
+                        mark_initial_failure(unit)
+                        continue
+                    if self._validate_existing_translation(unit):
+                        validated_spine_indices.add(unit.spine_index)
+                        success_origins.setdefault(
+                            unit.spine_index,
+                            (*primary_identity, 0),
+                        )
+                    else:
+                        mark_initial_failure(unit)
+                persist_state()
+            else:
+                for idx, unit in enumerate(units):
+                    if not unit.has_content or not unit.text_path:
+                        if unit.text_path and unit.text_path.exists():
+                            destination = self.translated_dir / unit.text_path.name
+                            destination.write_text(
+                                unit.text_path.read_text(encoding="utf-8"),
+                                encoding="utf-8",
                             )
-                            state.save(self.state_path)
-                            skipped_count += 1
-                            continue
+                        skipped_count += 1
+                        state.current_unit_index = max(
+                            state.current_unit_index,
+                            idx + 1,
+                        )
+                        persist_state()
+                        continue
 
-                        if dest.exists():
-                            source_text = unit.text_path.read_text(encoding="utf-8")
-                            candidate = dest.read_text(encoding="utf-8")
-                            src_lines = len([l for l in source_text.splitlines() if l.strip()])
-                            tl_lines = len([l for l in candidate.splitlines() if l.strip()])
-                            if tl_lines < src_lines:
-                                existing_translation = candidate
-                                logger.warning(
-                                    f"  Reopening incomplete completed unit {unit.text_path.name}: "
-                                    f"{tl_lines}/{src_lines} lines; continuing existing translation"
-                                )
-                            else:
-                                validated_spine_indices.discard(unit.spine_index)
-                                if all(
-                                    failed.spine_index != unit.spine_index
-                                    for failed in failed_units
-                                ):
-                                    failed_units.append(unit)
-                                hallucinated_count += 1
-                                logger.warning(
-                                    "  Reopening invalid completed unit "
-                                    f"{unit.text_path.name} in greedy recovery"
-                                )
-                                state.validated_spine_indices = sorted(
-                                    validated_spine_indices
-                                )
-                                state.save(self.state_path)
-                                skipped_count += 1
-                                continue
-                        else:
-                            validated_spine_indices.discard(unit.spine_index)
-                            if all(
-                                failed.spine_index != unit.spine_index
-                                for failed in failed_units
-                            ):
-                                failed_units.append(unit)
-                            state.validated_spine_indices = sorted(
-                                validated_spine_indices
-                            )
-                            state.save(self.state_path)
-                            skipped_count += 1
-                            continue
+                    if (
+                        unit.spine_index in validated_spine_indices
+                        and self._translation_pair(unit) is not None
+                    ):
+                        skipped_count += 1
+                        state.current_unit_index = max(
+                            state.current_unit_index,
+                            idx + 1,
+                        )
+                        persist_state()
+                        continue
 
-                    if existing_translation is None:
+                    already_processed = idx < state.current_unit_index
+                    if already_processed and self._validate_existing_translation(unit):
+                        validated_spine_indices.add(unit.spine_index)
+                        success_origins.setdefault(
+                            unit.spine_index,
+                            (*primary_identity, 0),
+                        )
+                        skipped_count += 1
+                        continue
+                    if already_processed:
+                        mark_initial_failure(unit)
                         skipped_count += 1
                         continue
 
-                if not unit.has_content or not unit.text_path:
-                    if unit.text_path and unit.text_path.exists():
-                        dest = self.translated_dir / unit.text_path.name
-                        dest.write_text(
-                            unit.text_path.read_text(encoding="utf-8"),
-                            encoding="utf-8",
-                        )
-                    skipped_count += 1
-                    state.completed_units.append(idx)
-                    state.current_unit_index = idx + 1
-                    state.save(self.state_path)
-                    continue
-
-                if existing_translation is None:
-                    logger.info(f"Translating [{idx + 1}/{len(units)}]: {unit.text_path.name}")
-                # Every new chapter starts on the model's ordinary zero-shot
-                # path.  Exemplars are recovery context, not a global prompt
-                # prefix for chapters which have not failed.
-                chapter_failed = self._translate_chapter(
-                    unit,
-                    existing_translation=existing_translation,
-                )
-                translated_count += 1
-
-                if not chapter_failed:
-                    if self._translation_pair(unit) is None:
-                        chapter_failed = True
-
-                if chapter_failed:
-                    validated_spine_indices.discard(unit.spine_index)
-                    hallucinated_count += 1
-                    if all(
-                        failed.spine_index != unit.spine_index
-                        for failed in failed_units
+                    logger.info(
+                        "Translating [%s/%s]: %s",
+                        idx + 1,
+                        len(units),
+                        unit.text_path.name,
+                    )
+                    chapter_failed = self._translate_chapter(
+                        unit,
+                        model_config=primary_model,
+                    )
+                    translated_count += 1
+                    if (
+                        chapter_failed
+                        or self._translation_pair(unit) is None
                     ):
-                        failed_units.append(unit)
-                    logger.warning(
-                        f"  Chapter marked as hallucinated "
-                        f"({hallucinated_count}/{translated_count} = "
-                        f"{hallucinated_count/translated_count:.0%})"
-                    )
-                    failed_units = _run_greedy(
-                        failed_units,
-                        units[:idx + 1],
-                        seed=active_references or None,
-                    )
-                else:
-                    validated_spine_indices.add(unit.spine_index)
+                        mark_initial_failure(unit)
+                    else:
+                        accept_initial_success(unit)
 
-                # Always mark completed — hallucinated chapters save best-effort output
-                # and can be fixed later with --retranslate
-                if idx not in state.completed_units:
-                    state.completed_units.append(idx)
-                state.current_unit_index = max(state.current_unit_index, idx + 1)
-                state.validated_spine_indices = sorted(validated_spine_indices)
-                state.save(self.state_path)
+                    state.current_unit_index = idx + 1
+                    persist_state()
 
             if failed_units:
-                failed_units = _run_greedy(
+                def persist_recovery_progress(
+                    reference_spines,
+                    recovery_stages,
+                    origins,
+                    validated_spines,
+                ):
+                    state.recovery_exemplar_spine_indices = list(reference_spines)
+                    # The recovery runner mutates these exact objects. Never
+                    # clear/update a callback argument into itself.
+                    assert recovery_stages is model_recovery_stages
+                    assert origins is success_origins
+                    assert validated_spines is validated_spine_indices
+                    persist_state()
+
+                result = self._recover_failed_with_model_stages(
                     failed_units,
                     units,
-                    seed=active_references or None,
+                    validated_spine_indices,
+                    model_recovery_stages,
+                    success_origins,
+                    references=active_references or None,
+                    progress_callback=persist_recovery_progress,
                 )
+                recovery_attempts = result["attempts"]
+                recovery_recovered = result["recovered"]
+                recovered_by_model = result["recovered_by_model"]
+                remaining = set(result["remaining"])
+                failed_units = [
+                    unit
+                    for unit in failed_units
+                    if unit.spine_index in remaining
+                ]
 
-            state.validated_spine_indices = sorted(validated_spine_indices)
-            state.validation_tracking_enabled = True
-            state.save(self.state_path)
+            persist_state()
 
         except BaseException:
             logger.warning("Interrupted — saving state")
-            state.save(self.state_path)
+            persist_state()
             if self.glossary_manager:
                 self.glossary_manager.save()
             raise
@@ -1095,20 +1143,22 @@ class NovelTranslator:
 
         elapsed = time.time() - start_time
         logger.info(
-            f"Translation complete: {translated_count} translated, "
-            f"{skipped_count} skipped in {elapsed:.1f}s"
+            "Translation complete: %s translated, %s skipped, %s unresolved in %.1fs",
+            translated_count,
+            skipped_count,
+            len(failed_units),
+            elapsed,
         )
         return {
             "translated": translated_count,
             "skipped": skipped_count,
             "hallucinated": hallucinated_count,
-            "greedy_attempts": greedy_attempts,
-            "greedy_recovered": greedy_recovered,
+            "recovery_attempts": recovery_attempts,
+            "recovery_recovered": recovery_recovered,
+            "recovered_by_model": recovered_by_model,
             "unresolved": len(failed_units),
             "elapsed": elapsed,
         }
-
-    # ─── Chapter Translation ───
 
     def _translate_chapter(
         self,
@@ -1117,10 +1167,10 @@ class NovelTranslator:
         exemplar: Optional[
             Tuple[str, str] | List[Tuple[str, str]]
         ] = None,
-        max_attempts: int = 1,
-        extract_glossary: bool = True,
+        model_config: Optional[dict] = None,
+        save_best_effort: bool = True,
     ) -> bool:
-        """Translate a single chapter: recall glossary → translate → extract glossary.
+        """Translate and validate one chapter body.
 
         Returns True if the chapter hallucinated (exhausted retries), False if OK.
         """
@@ -1150,7 +1200,7 @@ class NovelTranslator:
             glossary_prompt,
             existing_translation=existing_translation,
             exemplar=exemplar,
-            max_attempts=max_attempts,
+            model_config=model_config,
         )
 
         # Step 3: Repair images (using raw source for correct placeholders)
@@ -1164,30 +1214,38 @@ class NovelTranslator:
         # A resume repair must never replace the recoverable prefix with another
         # structurally incomplete attempt.
         if existing_translation is not None and tl_lines != src_lines:
+            existing_lines = len([
+                line
+                for line in existing_translation.splitlines()
+                if line.strip()
+            ])
+            if tl_lines > existing_lines:
+                temporary_path = dest.with_suffix(dest.suffix + ".tmp")
+                temporary_path.write_text(translated, encoding="utf-8")
+                temporary_path.replace(dest)
+                logger.info(
+                    "  Preserved longer verified continuation prefix for %s: %s -> %s lines",
+                    unit.file_name,
+                    existing_lines,
+                    tl_lines,
+                )
+            else:
+                logger.warning(
+                    "  Continuation did not extend verified prefix for %s: %s -> %s lines",
+                    unit.file_name,
+                    existing_lines,
+                    tl_lines,
+                )
             logger.warning(
                 f"  Continuation repair remains incomplete for {unit.file_name}: "
                 f"{tl_lines}/{src_lines} lines; preserving existing translation"
             )
             return True
 
-        # Step 4: Save fresh translations immediately. Resume repairs are saved
-        # after their glossary entry has been replaced below.
-        if existing_translation is None:
+        # Save the body before any best-effort glossary work performed by the
+        # caller. A valid body must never be lost behind a glossary failure.
+        if existing_translation is None and (save_best_effort or not exhausted):
             dest.write_text(translated, encoding="utf-8")
-
-        # Step 6: Extract glossary (cache hit on translation's source prefix)
-        if self.glossary_manager and extract_glossary and not exhausted:
-            chapter_id = unit.text_path.stem
-            if existing_translation is not None:
-                self.glossary_manager.rollback_chapter(chapter_id)
-            # Build same system prompt as translation for cache sharing
-            system_prompt = NOVEL_TRANSLATE_PROMPT
-            if glossary_prompt:
-                system_prompt = f"{NOVEL_TRANSLATE_PROMPT}\n\n{glossary_prompt}"
-            self.glossary_manager.extract_and_update(
-                source_text, translated, chapter_id,
-                translation_system_prompt=system_prompt,
-            )
 
         if existing_translation is not None:
             dest.write_text(translated, encoding="utf-8")
@@ -1203,14 +1261,21 @@ class NovelTranslator:
         exemplar: Optional[
             Tuple[str, str] | List[Tuple[str, str]]
         ] = None,
-        max_attempts: int = 1,
+        model_config: Optional[dict] = None,
     ) -> tuple:
         """Run translation with deterministic verification.
 
-        Returns (translated_text, exhausted_retries) where exhausted_retries
-        is True if all retry attempts were used without clean completion.
+        Returns ``(translated_text, failed)``. Provider 400/empty responses get
+        one clean retry inside this stage; semantic failure advances only in the
+        outer persisted recovery state machine.
         """
         from .novel_verifier import verify_translation
+
+        if model_config is None:
+            body_models = self._get_body_model_configs()
+            if not body_models:
+                raise ValueError("translate-novel requires an online translation model")
+            model_config = body_models[0]
 
         # Build system prompt with glossary
         system_prompt = NOVEL_TRANSLATE_PROMPT
@@ -1223,6 +1288,62 @@ class NovelTranslator:
         last_cont_output_lines = 0
         max_continuations = 10
         generation_error_retries = 1
+        best_verified_prefix = ""
+
+        def initial_history():
+            history = []
+            if exemplar is not None:
+                exemplars = exemplar if isinstance(exemplar, list) else [exemplar]
+                for exemplar_source, exemplar_translation in exemplars:
+                    history.extend([
+                        {"role": "user", "content": f"请翻译：\n{exemplar_source}"},
+                        {"role": "assistant", "content": exemplar_translation},
+                    ])
+            history.append({"role": "user", "content": f"请翻译：\n{source_text}"})
+            return history
+
+        def reset_history_to_verified_prefix(prefix):
+            nonlocal conversation_history, prev_translated_lines, last_cont_output_lines
+            conversation_history = initial_history()
+            if prefix:
+                conversation_history.append({"role": "assistant", "content": prefix})
+            prev_translated_lines = len(
+                [line for line in (prefix or "").splitlines() if line.strip()]
+            )
+            last_cont_output_lines = 0
+
+        def append_continuation(prefix, continuation):
+            """Join a continuation, repairing only its newly split tail."""
+            prefix_lines = [
+                line for line in (prefix or "").splitlines() if line.strip()
+            ]
+            continuation_lines = [
+                line for line in (continuation or "").splitlines() if line.strip()
+            ]
+            source_lines = [
+                line for line in source_text.splitlines() if line.strip()
+            ]
+            remaining_source = source_lines[len(prefix_lines):]
+            excess = len(continuation_lines) - len(remaining_source)
+            if self._embedding_provider and 0 < excess <= 4:
+                from .embedding_utils import repair_split_lines_embedding
+
+                repaired = repair_split_lines_embedding(
+                    remaining_source,
+                    continuation_lines,
+                    self._get_llm_client(),
+                    embedding_provider=self._embedding_provider,
+                    embedding_model=self._embedding_model,
+                    confidence_threshold=self._hallucination_threshold,
+                )
+                if repaired is not None:
+                    logger.info(
+                        "  Repaired %s split line(s) in new continuation tail",
+                        excess,
+                    )
+                    continuation_lines = repaired
+
+            return "\n".join(prefix_lines + continuation_lines)
 
         def generate_fn(prefix=None):
             nonlocal conversation_history, prev_translated_lines, last_cont_output_lines
@@ -1247,21 +1368,7 @@ class NovelTranslator:
             nonlocal conversation_history, prev_translated_lines, last_cont_output_lines
 
             if prefix is None:
-                conversation_history = []
-                if exemplar is not None:
-                    exemplars = (
-                        exemplar
-                        if isinstance(exemplar, list)
-                        else [exemplar]
-                    )
-                    for exemplar_source, exemplar_translation in exemplars:
-                        conversation_history.extend([
-                            {"role": "user", "content": f"请翻译：\n{exemplar_source}"},
-                            {"role": "assistant", "content": exemplar_translation},
-                        ])
-                conversation_history.append(
-                    {"role": "user", "content": f"请翻译：\n{source_text}"}
-                )
+                conversation_history = initial_history()
                 prev_translated_lines = 0
                 op_name = f"Novel translate {unit.file_name}"
             else:
@@ -1269,32 +1376,16 @@ class NovelTranslator:
                 current_translated_lines = len(prefix_lines)
                 last_line = prefix_lines[-1] if prefix_lines else ""
 
-                # Detect hallucination: if verifier truncated many lines from
-                # last continuation, fall back to prefix mode (rebuild history)
-                if last_cont_output_lines > 0:
-                    actual_added = current_translated_lines - prev_translated_lines
-                    lines_removed = last_cont_output_lines - actual_added
-                    if lines_removed >= 10:
-                        logger.warning(
-                            f"  Hallucination detected: continuation had {last_cont_output_lines} lines, "
-                            f"but only {actual_added} were kept ({lines_removed} removed). "
-                            f"Falling back to prefix mode (cache partially lost)."
-                        )
-                        conversation_history = [
-                            {"role": "user", "content": f"请翻译：\n{source_text}"},
-                            {"role": "assistant", "content": prefix},
-                        ]
-
                 conversation_history.append({
                     "role": "user",
                     "content": f"继续翻译，只输出中文译文。上一行译文：\n{last_line}",
                 })
                 op_name = f"Novel continue {unit.file_name} from line {current_translated_lines}"
 
-            result = self._stream_with_token_cutoff(
+            result = self._generate_with_model_config(
                 messages=conversation_history,
                 system_text=system_prompt,
-                max_output_tokens=CHUNK_OUTPUT_TOKEN_BUDGET,
+                model_config=model_config,
                 operation_name=op_name,
             )
             result = strip_spurious_headings(result, source_text)
@@ -1335,103 +1426,122 @@ class NovelTranslator:
                         f"({error_attempt + 1}/{generation_error_retries})"
                     )
 
-        # Verification model — same as translation model for now
-        verify_model_configs = self._get_model_configs()
+        # Keep model-specific recovery self-contained. A fallback body must not
+        # silently call the primary model during verification.
+        verify_model_configs = [model_config]
 
-        # Main loop: generate → verify → continue/complete
+        # One recovery stage: generate → verify → continue/complete.
         translated = None
-        for attempt in range(max_attempts):
-            if attempt == 0 and existing_translation is not None:
-                translated = existing_translation.strip()
-                conversation_history = [
-                    {"role": "user", "content": f"请翻译：\n{source_text}"},
-                    {"role": "assistant", "content": translated},
-                ]
-                prev_translated_lines = len(
-                    [l for l in translated.splitlines() if l.strip()]
-                )
-                last_cont_output_lines = 0
+        if existing_translation is not None:
+            translated = existing_translation.strip()
+            fixed_existing, existing_action = verify_translation(
+                source_text=source_text,
+                translated_text=translated,
+                llm_client=self._get_llm_client(),
+                model_configs=verify_model_configs,
+                is_first_chunk=True,
+                embedding_provider=self._embedding_provider,
+                embedding_model=self._embedding_model,
+                hallucination_threshold=self._hallucination_threshold,
+                strip_model_configs=self._strip_model_configs,
+            )
+            if existing_action == "complete":
+                return fixed_existing or "", False
+            if existing_action == "continue" and fixed_existing:
+                translated = fixed_existing
+                best_verified_prefix = fixed_existing
+                reset_history_to_verified_prefix(translated)
+                verified_prefix_lines = prev_translated_lines
                 try:
                     continuation = generate_with_retries(prefix=translated)
                 except _NovelGenerationRetriesExhausted:
                     logger.warning(
-                        "  Translation generation retries exhausted; preserving existing prefix"
+                        "  Translation generation retries exhausted; preserving verified prefix"
                     )
                     return translated, True
                 if continuation:
-                    translated = translated.rstrip("\n") + "\n" + continuation
+                    translated = append_continuation(translated, continuation)
                 logger.info(
-                    f"  Resumed existing translation: {prev_translated_lines} + "
+                    f"  Resumed verified translation: {verified_prefix_lines} + "
                     f"{last_cont_output_lines} lines"
                 )
             else:
-                # Initial translation
+                logger.warning(
+                    "  Existing translation has no valid prefix; retrying from clean context"
+                )
                 translated = None
+                conversation_history = []
+
+        if translated is None:
+            try:
+                translated = generate_with_retries(prefix=None)
+            except _NovelGenerationRetriesExhausted:
+                logger.warning(
+                    "  Translation generation retries exhausted before producing a prefix"
+                )
+                return "", True
+            init_lines = len([line for line in translated.splitlines() if line.strip()])
+            logger.info(f"  Initial translation: {init_lines} lines")
+
+        for cont_round in range(max_continuations + 1):
+            fixed_text, action = verify_translation(
+                source_text=source_text,
+                translated_text=translated,
+                llm_client=self._get_llm_client(),
+                model_configs=verify_model_configs,
+                is_first_chunk=(cont_round == 0),
+                embedding_provider=self._embedding_provider,
+                embedding_model=self._embedding_model,
+                hallucination_threshold=self._hallucination_threshold,
+                strip_model_configs=self._strip_model_configs,
+            )
+
+            if action == "complete":
+                src_n = len([line for line in source_text.splitlines() if line.strip()])
+                tl_n = len([line for line in fixed_text.splitlines() if line.strip()])
+                logger.info(
+                    f"  Lines: {src_n} source → {tl_n} translated "
+                    f"(diff={tl_n - src_n:+d})"
+                )
+                return fixed_text, False
+
+            if action == "continue":
+                raw_translated = translated
+                translated = fixed_text
+                best_verified_prefix = fixed_text or ""
+                if (fixed_text or "").strip() != (raw_translated or "").strip():
+                    logger.info(
+                        "  Verifier removed invalid output; rebuilding continuation history"
+                    )
+                    reset_history_to_verified_prefix(translated)
+                prefix_lines = len([line for line in translated.splitlines() if line.strip()])
                 try:
-                    raw_output = generate_with_retries(prefix=None)
+                    continuation = generate_with_retries(prefix=translated)
                 except _NovelGenerationRetriesExhausted:
                     logger.warning(
-                        "  Translation generation retries exhausted before producing a prefix"
+                        "  Translation generation retries exhausted; preserving verified prefix"
                     )
-                    return "", True
-                translated = raw_output
-                init_lines = len([l for l in raw_output.splitlines() if l.strip()])
-                logger.info(f"  Initial translation: {init_lines} lines (attempt {attempt + 1})")
-
-            # Verify + continuation loop
-            for cont_round in range(max_continuations + 1):
-                fixed_text, action = verify_translation(
-                    source_text=source_text,
-                    translated_text=translated,
-                    llm_client=self._get_llm_client(),
-                    model_configs=verify_model_configs,
-                    is_first_chunk=(cont_round == 0),
-                    embedding_provider=self._embedding_provider,
-                    embedding_model=self._embedding_model,
-                    hallucination_threshold=self._hallucination_threshold,
-                    strip_model_configs=self._strip_model_configs,
+                    return translated or "", True
+                continuation_lines = len(
+                    [line for line in continuation.splitlines() if line.strip()]
                 )
+                if continuation:
+                    translated = append_continuation(translated, continuation)
+                total_lines = len([line for line in translated.splitlines() if line.strip()])
+                logger.info(
+                    f"  Continuation {cont_round + 1}: "
+                    f"+{continuation_lines} lines → {total_lines} total "
+                    f"(was {prefix_lines})"
+                )
+                continue
 
-                if action == "complete":
-                    src_n = len([l for l in source_text.splitlines() if l.strip()])
-                    tl_n = len([l for l in fixed_text.splitlines() if l.strip()])
-                    logger.info(f"  Lines: {src_n} source → {tl_n} translated (diff={tl_n - src_n:+d})")
-                    return fixed_text, False
+            logger.warning("  Verifier rejected this recovery stage")
+            if existing_translation is not None:
+                return best_verified_prefix, True
+            return fixed_text or translated or "", True
 
-                elif action == "continue":
-                    translated = fixed_text
-                    prefix_lines = len([l for l in translated.splitlines() if l.strip()])
-                    try:
-                        continuation = generate_with_retries(prefix=translated)
-                    except _NovelGenerationRetriesExhausted:
-                        logger.warning(
-                            "  Translation generation retries exhausted; preserving verified prefix"
-                        )
-                        return translated or "", True
-                    continuation_lines = len(
-                        [l for l in continuation.splitlines() if l.strip()]
-                    )
-                    if continuation:
-                        translated = translated.rstrip("\n") + "\n" + continuation
-                    total_lines = len([l for l in translated.splitlines() if l.strip()])
-                    logger.info(
-                        f"  Continuation {cont_round + 1}: "
-                        f"+{continuation_lines} lines → {total_lines} total "
-                        f"(was {prefix_lines})"
-                    )
-
-                elif action == "retry":
-                    logger.warning(f"  Verifier requested retry (attempt {attempt + 1})")
-                    break  # Break continuation loop, retry from scratch
-
-            else:
-                # Exhausted continuations without completing
-                tl_n = len([l for l in (translated or "").splitlines() if l.strip()])
-                logger.warning(f"  Exhausted {max_continuations} continuations ({tl_n} lines)")
-                if translated:
-                    return translated, True
-
-        # Exhausted retries — return whatever we have
         tl_n = len([l for l in (translated or "").splitlines() if l.strip()])
-        logger.warning(f"  Exhausted {max_attempts} attempts, returning best effort ({tl_n} lines)")
-        return translated or "", True
+        logger.warning(
+            f"  Exhausted {max_continuations} continuations ({tl_n} lines)"
+        )
+        return best_verified_prefix or translated or "", True

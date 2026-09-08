@@ -52,8 +52,11 @@ class HTMLCompressor:
         lxml_html.fromstring() fails on unicode strings with XML declarations.
         This method encodes to bytes first when needed.
         """
-        # Check for XML declaration or encoding declaration
-        if html.lstrip().startswith('<?xml') or 'encoding=' in html[:200]:
+        # lxml rejects a Unicode string only when it has a real XML encoding
+        # declaration. Some EPUB generators comment that declaration out;
+        # encoding such an already-decoded string back to bytes then makes the
+        # HTML parser guess Latin-1 and corrupts all non-ASCII text.
+        if html.lstrip().startswith('<?xml'):
             return lxml_html.fromstring(html.encode('utf-8'))
         return lxml_html.fromstring(html)
 
@@ -190,6 +193,11 @@ class HTMLCompressor:
             elif unit_type == 'comment':
                 # Non-translatable: restore from mapping
                 body_parts.append(f'<!--{unit_map["content"]}-->')
+
+            elif unit_type == 'static_html':
+                # Markup-only content such as <p><br/><br/></p> carries no
+                # translatable text but must survive reconstruction verbatim.
+                body_parts.append(unit_map['content'])
 
             elif unit_type == 'void':
                 # Non-translatable: restore from mapping (use XML self-closing)
@@ -407,6 +415,19 @@ class HTMLCompressor:
             mapping.append({
                 'type': 'empty_block',
                 'outer_path': [(elem.tag, dict(elem.attrib))]
+            })
+            return
+
+        if not ''.join(elem.itertext()).strip():
+            units.append('')
+            mapping.append({
+                'type': 'static_html',
+                'content': etree.tostring(
+                    elem,
+                    encoding='unicode',
+                    method='xml',
+                    with_tail=False,
+                ),
             })
             return
 

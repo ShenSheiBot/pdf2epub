@@ -1,17 +1,19 @@
 """Long-context novel translation with deterministic recovery stages."""
 
-import os
 import re
-import json
 import time
 import signal
 import logging
 import tiktoken
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 
 from .novel_extractor import NovelUnit
 from .glossary_manager import GlossaryManager
+from .novel_source import compress_repetitive_source
+from .novel_state import NovelState
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,22 @@ class _NovelGenerationRetriesExhausted(RuntimeError):
     """Retryable translation generation failures exhausted their local budget."""
 
 
+class _NovelProviderQuotaExhausted(RuntimeError):
+    """One configured body provider cannot serve more work in this run."""
+
+
+@dataclass(frozen=True)
+class TranslationOutcome:
+    """Verified result of one chapter-stage attempt."""
+
+    text: str
+    status: Literal["complete", "verified_partial", "rejected"]
+
+    @property
+    def failed(self) -> bool:
+        return self.status != "complete"
+
+
 def _is_http_400_error(exception: Exception) -> bool:
     """Recognize SDK and proxy representations of an HTTP 400 response."""
     status_code = getattr(exception, "status_code", None)
@@ -52,7 +70,36 @@ def _is_http_400_error(exception: Exception) -> bool:
 
 
 def _is_retryable_novel_generation_error(exception: Exception) -> bool:
+    from ..utils.llm_client import SafetyBlockError
+
+    # Preserve safety errors for the caller's explicit provider routing.
+    if isinstance(exception, SafetyBlockError) or any(
+        marker in str(exception).lower()
+        for marker in ("content_filter", "content_policy", "safety block",
+                       "blocked due to safety", "prohibited_content")
+    ):
+        return False
     return isinstance(exception, _EmptyNovelTranslationResponse) or _is_http_400_error(exception)
+
+
+def _is_provider_quota_exhausted(exception: Exception) -> bool:
+    message = str(exception).lower()
+    quota_signal = any(
+        marker in message
+        for marker in (
+            "usage limit",
+            "quota exceeded",
+            "quota_exceeded",
+            "resource exhausted",
+            "resource_exhausted",
+        )
+    )
+    return quota_signal and (
+        "403" in message
+        or "429" in message
+        or "quota" in message
+        or "limit" in message
+    )
 
 NOVEL_TRANSLATE_PROMPT = (
     "你是一位精通二次元文化的资深轻小说翻译家。"
@@ -63,108 +110,6 @@ NOVEL_TRANSLATE_PROMPT = (
     "3. **保留标记：** [Image: xxx] 等标记原样保留，不要翻译或删除。\n"
     "4. **引号格式：** 对话使用直角引号「」和『』，不要替换为""或其他引号。"
 )
-
-
-# ─── State ───
-
-class NovelState:
-    """Persistent state for novel translation (resume support)."""
-
-    def __init__(
-        self,
-        current_unit_index: int = 0,
-        validated_spine_indices: List[int] = None,
-        recovery_exemplar_spine_indices: List[int] = None,
-        model_recovery_stages: Optional[dict] = None,
-        success_origins: Optional[dict] = None,
-        legacy_primary_recovery_stages: Optional[dict] = None,
-    ):
-        self.current_unit_index = current_unit_index
-        self.validated_spine_indices = validated_spine_indices or []
-        self.recovery_exemplar_spine_indices = (
-            recovery_exemplar_spine_indices or []
-        )
-        self.model_recovery_stages = model_recovery_stages or {}
-        self.success_origins = success_origins or {}
-        self.legacy_primary_recovery_stages = legacy_primary_recovery_stages or {}
-
-    def save(self, path: Path):
-        payload = json.dumps({
-            "current_unit_index": self.current_unit_index,
-            "validated_spine_indices": self.validated_spine_indices,
-            "recovery_exemplar_spine_indices": (
-                self.recovery_exemplar_spine_indices
-            ),
-            "model_recovery_stages": [
-                [target, provider, model, stage]
-                for (target, provider, model), stage in sorted(
-                    self.model_recovery_stages.items()
-                )
-            ],
-            "success_origins": [
-                [target, provider, model, stage]
-                for target, (provider, model, stage) in sorted(
-                    self.success_origins.items()
-                )
-            ],
-            "recovery_state_version": 3,
-        }, ensure_ascii=False, indent=2)
-        temporary_path = path.with_suffix(path.suffix + ".tmp")
-        temporary_path.write_text(payload, encoding="utf-8")
-        temporary_path.replace(path)
-
-    @classmethod
-    def load(cls, path: Path) -> "NovelState":
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if "primary_recovery_stages" in data:
-            legacy_primary_recovery_stages = {
-                int(item[0]): int(item[1])
-                for item in data.get("primary_recovery_stages", [])
-                if isinstance(item, list) and len(item) == 2
-            }
-        else:
-            # One-way migration from the old exemplar-combination state. The
-            # old implementation could record unbounded replacement sets; only
-            # the highest completed stage remains meaningful.
-            legacy_primary_recovery_stages = {}
-            for item in data.get("recovery_attempted_states", []):
-                if not isinstance(item, list) or len(item) != 2:
-                    continue
-                target, references = item
-                stage = min(2, len(references))
-                legacy_primary_recovery_stages[int(target)] = max(
-                    stage,
-                    legacy_primary_recovery_stages.get(int(target), 0),
-                )
-        model_recovery_stages = {
-            (int(item[0]), item[1], item[2]): int(item[3])
-            for item in data.get("model_recovery_stages", [])
-            if isinstance(item, list) and len(item) == 4
-        }
-        for item in data.get("fallback_attempted_states", []):
-            if not isinstance(item, list) or len(item) != 3:
-                continue
-            target, provider, model = item
-            model_recovery_stages[(int(target), provider, model)] = 2
-        success_origins = {
-            int(item[0]): (item[1], item[2], int(item[3]))
-            for item in data.get("success_origins", [])
-            if isinstance(item, list) and len(item) == 4
-        }
-        return cls(
-            current_unit_index=data.get("current_unit_index", 0),
-            validated_spine_indices=data.get("validated_spine_indices", []),
-            recovery_exemplar_spine_indices=(
-                data.get("recovery_exemplar_spine_indices", [])
-                if data.get("recovery_state_version", 0) >= 3
-                else []
-            ),
-            model_recovery_stages=model_recovery_stages,
-            success_origins=success_origins,
-            legacy_primary_recovery_stages=legacy_primary_recovery_stages,
-        )
-
-
 
 
 # ─── Image Repair ───
@@ -188,7 +133,12 @@ def strip_spurious_headings(translated_text: str, source_text: str) -> str:
     return '\n'.join(trans_lines)
 
 
-def repair_images(source_text: str, translated_text: str) -> str:
+def repair_images(
+    source_text: str,
+    translated_text: str,
+    *,
+    complete: bool = True,
+) -> str:
     """Ensure image placeholders match source exactly.
 
     - Remove hallucinated image placeholders (not in source)
@@ -217,7 +167,10 @@ def repair_images(source_text: str, translated_text: str) -> str:
             translated_images.add(m.group(0))
 
     # Re-insert missing images at original positions
+    covered_lines = len(translated_lines)
     for line_idx, placeholder in sorted(source_images.items()):
+        if not complete and line_idx >= covered_lines:
+            continue
         if placeholder not in translated_images:
             insert_at = min(line_idx, len(translated_lines))
             translated_lines.insert(insert_at, placeholder)
@@ -240,10 +193,21 @@ class NovelTranslator:
         resume: bool = False,
         output_dir: Optional[Path] = None,
     ):
+        source_name = source_language.strip().lower().replace("_", "-")
+        target_name = target_language.strip().lower().replace("_", "-")
+        if source_name not in {"japanese", "ja", "jp", "日文", "日语"}:
+            raise ValueError("translate-novel currently supports Japanese source only")
+        if target_name not in {
+            "chinese",
+            "simplified chinese",
+            "zh",
+            "zh-cn",
+            "中文",
+            "简体中文",
+        }:
+            raise ValueError("translate-novel currently supports Chinese target only")
         self.config = config
         self.book_title = book_title
-        self.source_language = source_language
-        self.target_language = target_language
         self.glossary_manager = glossary_manager
         self.resume = resume
 
@@ -310,206 +274,8 @@ class NovelTranslator:
             models.append(model)
         return models
 
-    def _get_anthropic_client(self, provider_name: str = "anthropic"):
-        """Get the raw Anthropic client for streaming calls."""
-        if not hasattr(self, "_anthropic_clients"):
-            self._anthropic_clients = {}
-        if provider_name not in self._anthropic_clients:
-            from ..utils.network_utils import AnthropicClient
-            providers = self.config.get("credentials", {}).get("providers", {})
-            anthropic_cfg = providers.get(provider_name, {})
-            api_key = anthropic_cfg.get("api_key", "")
-            if anthropic_cfg.get("api_key_env"):
-                api_key = os.environ.get(anthropic_cfg["api_key_env"], "")
-            self._anthropic_clients[provider_name] = AnthropicClient(
-                api_key=api_key,
-                base_url=anthropic_cfg.get("base_url"),
-            )
-        return self._anthropic_clients[provider_name]
-
     def _count_tokens(self, text: str) -> int:
         return len(self.tokenizer.encode(text))
-
-    def _stream_with_token_cutoff(
-        self,
-        messages: list,
-        system_text: str,
-        max_output_tokens: int,
-        operation_name: str,
-        model_config: dict,
-    ) -> str:
-        """Stream from Anthropic, stop when output reaches token budget.
-
-        After hitting the budget, continues streaming until the next newline
-        to avoid cutting a line in half.
-        """
-        client = self._get_anthropic_client(model_config["provider"])
-        model = model_config["model"]
-
-        # Use cache_control on system prompt and first user message
-        # so source text is cached across continuation rounds
-        system_with_cache = [
-            {"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}},
-        ]
-
-        # Add cache_control to first user message and last assistant message
-        # so the entire conversation prefix is cached across continuation rounds
-        cached_messages = []
-        for i, msg in enumerate(messages):
-            if i == 0 and msg.get("role") == "user":
-                cached_messages.append({
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": msg["content"], "cache_control": {"type": "ephemeral"}},
-                    ],
-                })
-            else:
-                cached_messages.append(msg)
-
-        # Mark the last assistant message for caching (if exists)
-        for i in range(len(cached_messages) - 1, -1, -1):
-            if cached_messages[i].get("role") == "assistant":
-                content = cached_messages[i].get("content", "")
-                if isinstance(content, str):
-                    cached_messages[i] = {
-                        "role": "assistant",
-                        "content": [
-                            {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}},
-                        ],
-                    }
-                break
-
-        request_kwargs = {
-            "model": model,
-            "messages": cached_messages,
-            "max_tokens": 64000,
-            "stream": True,
-            "system": system_with_cache,
-        }
-        # Opus 4.7+ deprecates temperature; only set for older models.
-        if not any(tag in model for tag in ("opus-4-7", "opus-4-8")):
-            request_kwargs["temperature"] = 0.1
-
-        import time as _time
-        from pdf2epub.utils.network_utils import (
-            _write_trace, _detect_streaming_hallucination,
-            is_transient_anthropic_error, extract_anthropic_stream_usage,
-            usage_status,
-        )
-
-        _trace_start = _time.monotonic()
-        _trace_error = None
-        response_text = ""
-        stopped_early = False
-        _usage = {}
-        _usage_source = "missing"
-
-        max_retries = client.num_retries
-        last_error = None
-
-        try:
-            for attempt in range(1 + max_retries):
-                if attempt > 0:
-                    wait = min(2 ** attempt, client.max_backoff_seconds)
-                    logger.warning(
-                        f"Retry {attempt}/{max_retries} for {operation_name}: "
-                        f"waiting {wait}s | {last_error}"
-                    )
-                    _time.sleep(wait)
-                    # Reset state for retry
-                    response_text = ""
-                    stopped_early = False
-                    _usage = {}
-                    _usage_source = "missing"
-
-                try:
-                    stream = client.client.messages.create(**request_kwargs)
-
-                    budget_hit = False
-                    stream_events = []
-                    chunk_count = 0
-
-                    for event in stream:
-                        if event.type in ("message_start", "message_delta"):
-                            stream_events.append(event)
-                        elif event.type == "content_block_delta":
-                            if hasattr(event.delta, 'text'):
-                                chunk = event.delta.text
-                                response_text += chunk
-                                chunk_count += 1
-
-                                # Hallucination guard: detect repetition loops
-                                if chunk_count % 20 == 0:
-                                    halt_reason = _detect_streaming_hallucination(response_text)
-                                    if halt_reason:
-                                        logger.warning(
-                                            f"Hallucination detected for {operation_name}: {halt_reason}. "
-                                            f"Halting stream at {len(response_text)} chars."
-                                        )
-                                        last_nl = response_text.rfind('\n')
-                                        if last_nl > 0:
-                                            response_text = response_text[:last_nl]
-                                        stopped_early = True
-                                        stream.close()
-                                        break
-
-                                if budget_hit:
-                                    # We hit the budget — finish the current line
-                                    if '\n' in chunk:
-                                        last_nl = response_text.rfind('\n')
-                                        if last_nl > 0:
-                                            response_text = response_text[:last_nl]
-                                        stopped_early = True
-                                        stream.close()
-                                        break
-                                elif '\n' in chunk:
-                                    # Check token count at line boundaries
-                                    current_tokens = self._count_tokens(response_text)
-                                    if current_tokens >= max_output_tokens:
-                                        budget_hit = True
-                                        last_nl = response_text.rfind('\n')
-                                        if last_nl > 0:
-                                            response_text = response_text[:last_nl]
-                                        stopped_early = True
-                                        stream.close()
-                                        break
-                    # Extract cumulative usage from all stream events.
-                    _usage, _usage_source = extract_anthropic_stream_usage(stream_events)
-                    _status = usage_status(_usage, response_text)
-                    if _usage:
-                        logger.info(f"Anthropic {operation_name} usage ({_status}): {_usage}")
-                    else:
-                        logger.warning(f"Anthropic {operation_name} usage unavailable")
-
-                    # Clean: remove empty lines
-                    cleaned = '\n'.join(l for l in response_text.splitlines() if l.strip())
-                    return cleaned
-
-                except Exception as e:
-                    last_error = str(e)
-                    if is_transient_anthropic_error(e) and attempt < max_retries:
-                        continue  # retry
-                    _trace_error = str(e)
-                    raise
-        finally:
-            _write_trace({
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "operation": operation_name,
-                "provider": model_config["provider"],
-                "model": model,
-                "duration_ms": int((_time.monotonic() - _trace_start) * 1000),
-                "input_tokens": _usage.get("input_tokens", 0),
-                "output_tokens": _usage.get("output_tokens", 0),
-                "cache_read_tokens": _usage.get("cache_read_input_tokens", 0),
-                "cache_write_tokens": _usage.get("cache_creation_input_tokens", 0),
-                "usage_source": _usage_source,
-                "usage_status": usage_status(_usage, response_text),
-                "raw_request": cached_messages,
-                "raw_response": response_text,
-                "stopped_early": stopped_early,
-                "error": _trace_error,
-                "partial_response_length": len(response_text) if _trace_error else 0,
-            })
 
     def _generate_with_model_config(
         self,
@@ -519,34 +285,36 @@ class NovelTranslator:
         operation_name: str,
     ) -> str:
         """Generate one body response through one explicitly selected model."""
-        provider_config = (
-            getattr(self, "config", {}).get("credentials", {})
-            .get("providers", {})
-            .get(model_config["provider"], {})
-        )
-        provider_type = provider_config.get("type")
-        if provider_type == "anthropic" or model_config["provider"] == "anthropic":
-            return self._stream_with_token_cutoff(
-                messages=messages,
-                system_text=system_text,
-                max_output_tokens=CHUNK_OUTPUT_TOKEN_BUDGET,
-                operation_name=operation_name,
-                model_config=model_config,
-            )
-
         from ..utils.llm_client import LLMGenerateConfig
 
         prompt = [
             {"role": "system", "content": system_text},
             *messages,
         ]
-        result = self._get_llm_client().generate_content_stream(
-            provider=model_config["provider"],
-            model=model_config["model"],
-            contents=prompt,
-            config=LLMGenerateConfig(temperature=0.1, max_tokens=64000),
-            operation_name=operation_name,
-        )
+        generation_config = LLMGenerateConfig(temperature=0.1, max_tokens=64000)
+        generation_config.enable_cache = True
+        generation_config.cache_last_assistant = True
+        generation_config.soft_output_token_limit = CHUNK_OUTPUT_TOKEN_BUDGET
+        generation_config.return_partial_on_hallucination = True
+        try:
+            result = self._get_llm_client().generate_content_stream(
+                provider=model_config["provider"],
+                model=model_config["model"],
+                contents=prompt,
+                config=generation_config,
+                operation_name=operation_name,
+            )
+        except Exception as exc:
+            if (
+                isinstance(exc, ValueError)
+                and "empty response" in str(exc).lower()
+            ):
+                raise _EmptyNovelTranslationResponse(str(exc)) from exc
+            if _is_provider_quota_exhausted(exc):
+                raise _NovelProviderQuotaExhausted(
+                    f"{model_config['provider']}/{model_config['model']} quota exhausted"
+                ) from exc
+            raise
         return "\n".join(line for line in result.splitlines() if line.strip())
 
     # ─── Main Loop ───
@@ -563,8 +331,6 @@ class NovelTranslator:
         if not destination.exists():
             return None
 
-        from .chunked_translator import compress_repetitive_source
-
         source = compress_repetitive_source(
             unit.text_path.read_text(encoding="utf-8")
         )
@@ -575,17 +341,55 @@ class NovelTranslator:
             return None
         return source, translated
 
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def _validation_record_matches(
+        self,
+        state: NovelState,
+        unit: NovelUnit,
+    ) -> bool:
+        record = state.validation_records.get(unit.spine_index)
+        if not record or not unit.text_path:
+            return False
+        destination = self.translated_dir / unit.text_path.name
+        if not destination.exists():
+            return False
+        return (
+            record.get("source_sha256") == self._file_sha256(unit.text_path)
+            and record.get("translation_sha256") == self._file_sha256(destination)
+        )
+
+    def _record_validation(
+        self,
+        state: NovelState,
+        unit: NovelUnit,
+        origin: Tuple[Optional[str], Optional[str], int],
+    ) -> None:
+        if not unit.text_path:
+            raise ValueError("validated novel unit has no source path")
+        destination = self.translated_dir / unit.text_path.name
+        if not destination.exists():
+            raise ValueError("validated novel unit has no translated output")
+        provider, model, stage = origin
+        state.validation_records[unit.spine_index] = {
+            "source_sha256": self._file_sha256(unit.text_path),
+            "translation_sha256": self._file_sha256(destination),
+            "provider": provider,
+            "model": model,
+            "stage": int(stage),
+        }
+
     def invalidate_translation_validation(self, spine_index: int) -> None:
         """Invalidate persisted recovery trust before replacing an output."""
         if not self.state_path.exists():
             return
         state = NovelState.load(self.state_path)
-        validated = set(state.validated_spine_indices)
-        validated.discard(spine_index)
         was_recovery_exemplar = (
             spine_index in state.recovery_exemplar_spine_indices
         )
-        state.validated_spine_indices = sorted(validated)
+        state.validation_records.pop(spine_index, None)
         state.recovery_exemplar_spine_indices = [
             reference
             for reference in state.recovery_exemplar_spine_indices
@@ -595,23 +399,97 @@ class NovelTranslator:
             key: stage
             for key, stage in state.model_recovery_stages.items()
             if key[0] != spine_index
-            and not (was_recovery_exemplar and key[0] not in validated)
+            and not (
+                was_recovery_exemplar
+                and key[0] not in state.validation_records
+            )
         }
         state.legacy_primary_recovery_stages.pop(spine_index, None)
-        state.success_origins.pop(spine_index, None)
         state.save(self.state_path)
 
-    def mark_translation_validated(self, spine_index: int) -> None:
+    def mark_translation_validated(
+        self,
+        unit: NovelUnit,
+        model_config: Optional[dict] = None,
+        stage: int = 0,
+    ) -> None:
         """Persist that the current output and its glossary update completed."""
         state = (
             NovelState.load(self.state_path)
             if self.state_path.exists()
             else NovelState()
         )
-        validated = set(state.validated_spine_indices)
-        validated.add(spine_index)
-        state.validated_spine_indices = sorted(validated)
+        model_config = model_config or self._get_body_model_configs()[0]
+        self._record_validation(
+            state,
+            unit,
+            (model_config["provider"], model_config["model"], stage),
+        )
         state.save(self.state_path)
+
+    def retranslate_unit(self, unit: NovelUnit) -> TranslationOutcome:
+        """Replace one chapter only after a complete translation succeeds."""
+        if not unit.has_content or not unit.text_path:
+            raise ValueError("cannot retranslate an empty novel unit")
+        models = self._get_body_model_configs()
+        if not models:
+            raise ValueError(
+                "translate-novel requires at least one online translation model"
+            )
+
+        source_raw = unit.text_path.read_text(encoding="utf-8")
+        source = compress_repetitive_source(source_raw)
+        if self._count_tokens(source) > MAX_CHAPTER_TOKENS:
+            raise ValueError(
+                f"Chapter {unit.file_name} is too long to retranslate"
+            )
+        glossary_prompt = (
+            self.glossary_manager.recall(source)
+            if self.glossary_manager
+            else ""
+        )
+        primary_model = models[0]
+        outcome = self._run_translation(
+            unit,
+            source,
+            glossary_prompt,
+            model_config=primary_model,
+        )
+        if outcome.failed:
+            return outcome
+
+        translated = repair_images(source_raw, outcome.text)
+        source_lines = [line for line in source.splitlines() if line.strip()]
+        translated_lines = [
+            line for line in translated.splitlines() if line.strip()
+        ]
+        if len(source_lines) != len(translated_lines):
+            logger.warning(
+                "Retranslation image repair broke line alignment for %s: %s → %s",
+                unit.text_path.name,
+                len(source_lines),
+                len(translated_lines),
+            )
+            return TranslationOutcome(translated, "rejected")
+        translated = "\n".join(translated_lines)
+        destination = self.translated_dir / unit.text_path.name
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        temporary.write_text(translated, encoding="utf-8")
+        temporary.replace(destination)
+        self.invalidate_translation_validation(unit.spine_index)
+        self.mark_translation_validated(unit, model_config=primary_model)
+        try:
+            self._refresh_translation_glossary(
+                unit,
+                model_configs=[primary_model],
+            )
+        except Exception as exc:
+            logger.warning(
+                "Glossary refresh failed after retranslation for %s: %s",
+                unit.text_path.name,
+                exc,
+            )
+        return TranslationOutcome(translated, "complete")
 
     def _validate_existing_translation(self, unit: NovelUnit) -> bool:
         """Run an existing output through the same verifier as live translation."""
@@ -621,22 +499,35 @@ class NovelTranslator:
         if not destination.exists():
             return False
 
-        from .chunked_translator import compress_repetitive_source
-        from .novel_verifier import verify_translation
+        from .novel_verifier import (
+            VerificationUnavailableError,
+            verify_translation,
+        )
 
         source_raw = unit.text_path.read_text(encoding="utf-8")
         source = compress_repetitive_source(source_raw)
         translated = destination.read_text(encoding="utf-8")
-        fixed, action = verify_translation(
-            source_text=source,
-            translated_text=translated,
-            llm_client=self._get_llm_client(),
-            model_configs=self._get_model_configs(),
-            embedding_provider=self._embedding_provider,
-            embedding_model=self._embedding_model,
-            hallucination_threshold=self._hallucination_threshold,
-            strip_model_configs=self._strip_model_configs,
-        )
+        try:
+            fixed, action = verify_translation(
+                source_text=source,
+                translated_text=translated,
+                llm_client=self._get_llm_client(),
+                model_configs=self._get_model_configs(),
+                is_first_chunk=False,
+                embedding_provider=self._embedding_provider,
+                embedding_model=self._embedding_model,
+                hallucination_threshold=self._hallucination_threshold,
+                strip_model_configs=self._strip_model_configs,
+            )
+        except VerificationUnavailableError as exc:
+            if exc.__cause__ is not None:
+                raise exc.__cause__
+            logger.warning(
+                "Existing translation could not be verified for %s; "
+                "routing it through recovery",
+                unit.text_path.name,
+            )
+            return False
         if action != "complete" or fixed is None:
             return False
 
@@ -708,8 +599,6 @@ class NovelTranslator:
         if not self.glossary_manager or not unit.text_path:
             return
 
-        from .chunked_translator import compress_repetitive_source
-
         self.glossary_manager.rollback_chapter(unit.text_path.stem)
         source = compress_repetitive_source(
             unit.text_path.read_text(encoding="utf-8")
@@ -762,15 +651,25 @@ class NovelTranslator:
                 and self._translation_pair(reference[0]) is not None
             ):
                 fixed_references.append(reference)
-        selected_ids = {unit.spine_index for unit, _ in fixed_references}
-        fixed_references.extend(self._select_recovery_exemplars(
-            all_units,
-            validated_spine_indices,
-            failed_spines | selected_ids,
-            success_origins=success_origins,
-            limit=max(0, 2 - len(fixed_references)),
-        ))
         fixed_references = fixed_references[:2]
+
+        def grow_fixed_references():
+            if len(fixed_references) >= 2:
+                return
+            selected_ids = {unit.spine_index for unit, _ in fixed_references}
+            candidates = self._select_recovery_exemplars(
+                all_units,
+                validated_spine_indices,
+                (
+                    set(remaining) - validated_spine_indices
+                ) | selected_ids,
+                success_origins=success_origins,
+                limit=len(all_units),
+            )
+            for candidate in candidates:
+                fixed_references.append(candidate)
+                if len(fixed_references) == 2:
+                    break
 
         def persist_progress():
             if progress_callback is not None:
@@ -781,6 +680,7 @@ class NovelTranslator:
                     validated_spine_indices,
                 )
 
+        grow_fixed_references()
         persist_progress()
         attempts = 0
         recovered = 0
@@ -789,14 +689,16 @@ class NovelTranslator:
         for spine_index in remaining:
             unit = units_by_spine[spine_index]
             recovered_unit = False
+            grow_fixed_references()
+            stage_references = list(fixed_references)
 
             for model_index, model_config in enumerate(models):
                 identity = (model_config["provider"], model_config["model"])
                 available_stages = [(0, [])]
-                if fixed_references:
-                    available_stages.append((1, fixed_references[:1]))
-                if len(fixed_references) == 2:
-                    available_stages.append((2, fixed_references))
+                if stage_references:
+                    available_stages.append((1, stage_references[:1]))
+                if len(stage_references) == 2:
+                    available_stages.append((2, stage_references))
                 highest_stage = available_stages[-1][0]
 
                 if model_index > 0:
@@ -840,7 +742,6 @@ class NovelTranslator:
                             else None
                         ),
                         model_config=model_config,
-                        save_best_effort=False,
                     )
                     # Provider exceptions do not reach this point and therefore
                     # do not advance the persistent stage.
@@ -860,6 +761,12 @@ class NovelTranslator:
                         recovered_by_model.get(model_name, 0) + 1
                     )
                     persist_progress()
+
+                    if len(fixed_references) < 2:
+                        pair = self._translation_pair(unit)
+                        if pair is not None:
+                            fixed_references.append((unit, pair))
+                            persist_progress()
 
                     try:
                         self._refresh_translation_glossary(
@@ -912,22 +819,71 @@ class NovelTranslator:
             raise ValueError("translate-novel requires at least one online translation model")
         primary_model = models[0]
         primary_identity = (primary_model["provider"], primary_model["model"])
+        units_by_spine = {unit.spine_index: unit for unit in units}
 
         model_recovery_stages = dict(state.model_recovery_stages)
+        success_origins = dict(state.success_origins)
         for spine_index, stage in state.legacy_primary_recovery_stages.items():
             key = (spine_index, *primary_identity)
             model_recovery_stages[key] = max(
                 stage,
                 model_recovery_stages.get(key, -1),
             )
-            if spine_index in state.validated_spine_indices:
-                state.success_origins.setdefault(
+            if spine_index in state.validation_records:
+                success_origins.setdefault(
                     spine_index,
                     (*primary_identity, stage),
                 )
         state.legacy_primary_recovery_stages = {}
-        success_origins = dict(state.success_origins)
-        validated_spine_indices = set(state.validated_spine_indices)
+
+        legacy_unbound_validations = {
+            spine_index
+            for spine_index, record in state.validation_records.items()
+            if spine_index in units_by_spine
+            and (
+                not record.get("source_sha256")
+                or not record.get("translation_sha256")
+            )
+        }
+        validated_spine_indices = {
+            spine_index
+            for spine_index in state.validation_records
+            if spine_index in units_by_spine
+            and self._validation_record_matches(
+                state,
+                units_by_spine[spine_index],
+            )
+        }
+        stale_validations = (
+            set(state.validation_records)
+            - validated_spine_indices
+            - legacy_unbound_validations
+        )
+        invalid_exemplar = bool(
+            stale_validations & set(state.recovery_exemplar_spine_indices)
+        )
+        for spine_index in stale_validations:
+            state.validation_records.pop(spine_index, None)
+            success_origins.pop(spine_index, None)
+            model_recovery_stages = {
+                key: stage
+                for key, stage in model_recovery_stages.items()
+                if key[0] != spine_index
+            }
+        if invalid_exemplar:
+            state.recovery_exemplar_spine_indices = [
+                spine_index
+                for spine_index in state.recovery_exemplar_spine_indices
+                if spine_index in validated_spine_indices
+            ]
+            model_recovery_stages = {
+                key: stage
+                for key, stage in model_recovery_stages.items()
+                if key[0] in validated_spine_indices
+            }
+            logger.warning(
+                "Persisted recovery exemplar changed; invalidated dependent stages"
+            )
         failed_units = []
         translated_count = 0
         skipped_count = 0
@@ -936,25 +892,18 @@ class NovelTranslator:
         recovery_recovered = 0
         recovered_by_model = {}
         active_references = []
-        units_by_spine = {unit.spine_index: unit for unit in units}
 
         def persist_state():
             state.model_recovery_stages = dict(model_recovery_stages)
-            state.success_origins = dict(success_origins)
-            state.validated_spine_indices = sorted(validated_spine_indices)
             state.save(self.state_path)
 
-        if state.recovery_exemplar_spine_indices:
-            for reference_spine in state.recovery_exemplar_spine_indices:
-                reference_unit = units_by_spine.get(reference_spine)
-                if (
-                    reference_unit is None
-                    or reference_spine not in validated_spine_indices
-                ):
-                    continue
-                reference_pair = self._translation_pair(reference_unit)
-                if reference_pair is not None:
-                    active_references.append((reference_unit, reference_pair))
+        def existing_output_origin(spine_index):
+            if spine_index in stale_validations:
+                return (None, None, 0)
+            return success_origins.get(
+                spine_index,
+                (*primary_identity, 0),
+            )
 
         _prev_sigterm = signal.getsignal(signal.SIGTERM)
 
@@ -965,15 +914,31 @@ class NovelTranslator:
                 self.glossary_manager.save()
             raise SystemExit(128 + signum)
 
-        def mark_initial_failure(unit):
+        def mark_initial_failure(unit, *, record_primary_stage=True):
             nonlocal hallucinated_count
+            was_recovery_exemplar = (
+                unit.spine_index in state.recovery_exemplar_spine_indices
+            )
             validated_spine_indices.discard(unit.spine_index)
             success_origins.pop(unit.spine_index, None)
-            key = (unit.spine_index, *primary_identity)
-            model_recovery_stages[key] = max(
-                0,
-                model_recovery_stages.get(key, -1),
-            )
+            state.validation_records.pop(unit.spine_index, None)
+            if was_recovery_exemplar:
+                state.recovery_exemplar_spine_indices = [
+                    spine_index
+                    for spine_index in state.recovery_exemplar_spine_indices
+                    if spine_index != unit.spine_index
+                ]
+                model_recovery_stages.clear()
+                logger.warning(
+                    "Persisted recovery exemplar failed migration validation; "
+                    "invalidated dependent stages"
+                )
+            if record_primary_stage:
+                key = (unit.spine_index, *primary_identity)
+                model_recovery_stages[key] = max(
+                    0,
+                    model_recovery_stages.get(key, -1),
+                )
             if all(
                 failed.spine_index != unit.spine_index
                 for failed in failed_units
@@ -984,6 +949,11 @@ class NovelTranslator:
         def accept_initial_success(unit):
             validated_spine_indices.add(unit.spine_index)
             success_origins[unit.spine_index] = (*primary_identity, 0)
+            self._record_validation(
+                state,
+                unit,
+                (*primary_identity, 0),
+            )
             persist_state()
             try:
                 self._refresh_translation_glossary(
@@ -1013,6 +983,20 @@ class NovelTranslator:
                         and self._translation_pair(unit) is not None
                     ):
                         continue
+                    if unit.spine_index in legacy_unbound_validations:
+                        if self._validate_existing_translation(unit):
+                            validated_spine_indices.add(unit.spine_index)
+                            self._record_validation(
+                                state,
+                                unit,
+                                success_origins.get(
+                                    unit.spine_index,
+                                    (*primary_identity, 0),
+                                ),
+                            )
+                        else:
+                            mark_initial_failure(unit)
+                        continue
                     if any(
                         target == unit.spine_index
                         for target, _provider, _model in model_recovery_stages
@@ -1024,9 +1008,11 @@ class NovelTranslator:
                         continue
                     if self._validate_existing_translation(unit):
                         validated_spine_indices.add(unit.spine_index)
-                        success_origins.setdefault(
-                            unit.spine_index,
-                            (*primary_identity, 0),
+                        origin = existing_output_origin(unit.spine_index)
+                        self._record_validation(
+                            state,
+                            unit,
+                            origin,
                         )
                     else:
                         mark_initial_failure(unit)
@@ -1060,12 +1046,41 @@ class NovelTranslator:
                         persist_state()
                         continue
 
+                    if unit.spine_index in legacy_unbound_validations:
+                        if self._validate_existing_translation(unit):
+                            validated_spine_indices.add(unit.spine_index)
+                            self._record_validation(
+                                state,
+                                unit,
+                                success_origins.get(
+                                    unit.spine_index,
+                                    (*primary_identity, 0),
+                                ),
+                            )
+                            skipped_count += 1
+                            state.current_unit_index = max(
+                                state.current_unit_index,
+                                idx + 1,
+                            )
+                            persist_state()
+                            continue
+                        mark_initial_failure(unit)
+                        skipped_count += 1
+                        state.current_unit_index = max(
+                            state.current_unit_index,
+                            idx + 1,
+                        )
+                        persist_state()
+                        continue
+
                     already_processed = idx < state.current_unit_index
                     if already_processed and self._validate_existing_translation(unit):
                         validated_spine_indices.add(unit.spine_index)
-                        success_origins.setdefault(
-                            unit.spine_index,
-                            (*primary_identity, 0),
+                        origin = existing_output_origin(unit.spine_index)
+                        self._record_validation(
+                            state,
+                            unit,
+                            origin,
                         )
                         skipped_count += 1
                         continue
@@ -1096,6 +1111,17 @@ class NovelTranslator:
                     state.current_unit_index = idx + 1
                     persist_state()
 
+            for reference_spine in state.recovery_exemplar_spine_indices:
+                reference_unit = units_by_spine.get(reference_spine)
+                if (
+                    reference_unit is None
+                    or reference_spine not in validated_spine_indices
+                ):
+                    continue
+                reference_pair = self._translation_pair(reference_unit)
+                if reference_pair is not None:
+                    active_references.append((reference_unit, reference_pair))
+
             if failed_units:
                 def persist_recovery_progress(
                     reference_spines,
@@ -1109,6 +1135,21 @@ class NovelTranslator:
                     assert recovery_stages is model_recovery_stages
                     assert origins is success_origins
                     assert validated_spines is validated_spine_indices
+                    for spine_index in list(state.validation_records):
+                        if spine_index not in validated_spine_indices:
+                            state.validation_records.pop(spine_index, None)
+                    for spine_index in validated_spine_indices:
+                        unit = units_by_spine.get(spine_index)
+                        if unit is None or self._validation_record_matches(state, unit):
+                            continue
+                        self._record_validation(
+                            state,
+                            unit,
+                            success_origins.get(
+                                spine_index,
+                                (*primary_identity, 0),
+                            ),
+                        )
                     persist_state()
 
                 result = self._recover_failed_with_model_stages(
@@ -1168,16 +1209,14 @@ class NovelTranslator:
             Tuple[str, str] | List[Tuple[str, str]]
         ] = None,
         model_config: Optional[dict] = None,
-        save_best_effort: bool = True,
     ) -> bool:
         """Translate and validate one chapter body.
 
-        Returns True if the chapter hallucinated (exhausted retries), False if OK.
+        Returns ``True`` unless this stage produced a complete validated body.
         """
         source_text_raw = unit.text_path.read_text(encoding="utf-8")
 
         # Degeneration guard: truncate repetitive kana sequences in source
-        from .chunked_translator import compress_repetitive_source
         source_text = compress_repetitive_source(source_text_raw)
 
         # Input length guard
@@ -1194,7 +1233,7 @@ class NovelTranslator:
             glossary_prompt = self.glossary_manager.recall(source_text)
 
         # Step 2: Translate
-        translated, exhausted = self._run_translation(
+        outcome = self._run_translation(
             unit,
             source_text,
             glossary_prompt,
@@ -1204,53 +1243,69 @@ class NovelTranslator:
         )
 
         # Step 3: Repair images (using raw source for correct placeholders)
-        translated = repair_images(source_text_raw, translated)
+        translated = repair_images(
+            source_text_raw,
+            outcome.text,
+            complete=outcome.status == "complete",
+        )
 
         dest = self.translated_dir / unit.text_path.name
         src_lines = len([l for l in source_text.splitlines() if l.strip()])
         tl_lines = len([l for l in translated.splitlines() if l.strip()])
         logger.info(f"  Lines: {src_lines} → {tl_lines} (diff={tl_lines - src_lines:+d})")
 
-        # A resume repair must never replace the recoverable prefix with another
-        # structurally incomplete attempt.
-        if existing_translation is not None and tl_lines != src_lines:
-            existing_lines = len([
-                line
-                for line in existing_translation.splitlines()
-                if line.strip()
-            ])
-            if tl_lines > existing_lines:
-                temporary_path = dest.with_suffix(dest.suffix + ".tmp")
-                temporary_path.write_text(translated, encoding="utf-8")
-                temporary_path.replace(dest)
-                logger.info(
-                    "  Preserved longer verified continuation prefix for %s: %s -> %s lines",
-                    unit.file_name,
-                    existing_lines,
-                    tl_lines,
-                )
-            else:
-                logger.warning(
-                    "  Continuation did not extend verified prefix for %s: %s -> %s lines",
-                    unit.file_name,
-                    existing_lines,
-                    tl_lines,
-                )
+        if outcome.status in ("complete", "verified_partial") and translated:
+            temporary_path = dest.with_suffix(dest.suffix + ".tmp")
+            temporary_path.write_text(translated, encoding="utf-8")
+            temporary_path.replace(dest)
+        if outcome.status == "verified_partial":
             logger.warning(
-                f"  Continuation repair remains incomplete for {unit.file_name}: "
-                f"{tl_lines}/{src_lines} lines; preserving existing translation"
+                "  Preserved verified continuation prefix for %s: %s/%s lines",
+                unit.file_name,
+                tl_lines,
+                src_lines,
             )
-            return True
+        return outcome.failed
 
-        # Save the body before any best-effort glossary work performed by the
-        # caller. A valid body must never be lost behind a glossary failure.
-        if existing_translation is None and (save_best_effort or not exhausted):
-            dest.write_text(translated, encoding="utf-8")
+    def _repair_line_alignment(self, unit, source_text, translated, model_config):
+        """Ask the selected body model for mechanical edits, then verify normally."""
+        from .novel_alignment import (
+            ALIGNMENT_REPAIR_PROMPT,
+            apply_alignment_repair,
+            numbered_lines,
+        )
 
-        if existing_translation is not None:
-            dest.write_text(translated, encoding="utf-8")
-
-        return exhausted
+        messages = [{"role": "user", "content": (
+            f"原文：\n{numbered_lines(source_text)}\n\n"
+            f"现有译文：\n{numbered_lines(translated)}"
+        )}]
+        for attempt in range(2):
+            try:
+                response = self._generate_with_model_config(
+                    messages=messages,
+                    system_text=ALIGNMENT_REPAIR_PROMPT,
+                    model_config=model_config,
+                    operation_name=(
+                        f"Novel repair line alignment {unit.file_name} "
+                        f"(attempt {attempt + 1})"
+                    ),
+                )
+            except Exception as exc:
+                if not _is_retryable_novel_generation_error(exc):
+                    raise
+                logger.warning("  Retryable alignment repair request failure: %s", exc)
+                continue
+            try:
+                candidate = apply_alignment_repair(translated, response, source_text)
+            except ValueError as exc:
+                logger.warning("  Invalid alignment repair operations: %s", exc)
+                messages.extend([
+                    {"role": "assistant", "content": response},
+                    {"role": "user", "content": f"操作无法应用：{exc}。请更正JSON操作。"},
+                ])
+                continue
+            return candidate if candidate != translated else None
+        return None
 
     def _run_translation(
         self,
@@ -1262,14 +1317,18 @@ class NovelTranslator:
             Tuple[str, str] | List[Tuple[str, str]]
         ] = None,
         model_config: Optional[dict] = None,
-    ) -> tuple:
+    ) -> TranslationOutcome:
         """Run translation with deterministic verification.
 
-        Returns ``(translated_text, failed)``. Provider 400/empty responses get
+        Returns a provenance-bearing outcome. Provider 400/empty responses get
         one clean retry inside this stage; semantic failure advances only in the
         outer persisted recovery state machine.
         """
-        from .novel_verifier import verify_translation
+        from .novel_verifier import (
+            VerificationUnavailableError,
+            _check_preamble,
+            verify_translation,
+        )
 
         if model_config is None:
             body_models = self._get_body_model_configs()
@@ -1289,6 +1348,9 @@ class NovelTranslator:
         max_continuations = 10
         generation_error_retries = 1
         best_verified_prefix = ""
+        alignment_repair_attempted = False
+        completion_tail_rejected = False
+        clean_completion_retry_attempted = False
 
         def initial_history():
             history = []
@@ -1313,36 +1375,13 @@ class NovelTranslator:
             last_cont_output_lines = 0
 
         def append_continuation(prefix, continuation):
-            """Join a continuation, repairing only its newly split tail."""
+            """Join a continuation without rewriting model output."""
             prefix_lines = [
                 line for line in (prefix or "").splitlines() if line.strip()
             ]
             continuation_lines = [
                 line for line in (continuation or "").splitlines() if line.strip()
             ]
-            source_lines = [
-                line for line in source_text.splitlines() if line.strip()
-            ]
-            remaining_source = source_lines[len(prefix_lines):]
-            excess = len(continuation_lines) - len(remaining_source)
-            if self._embedding_provider and 0 < excess <= 4:
-                from .embedding_utils import repair_split_lines_embedding
-
-                repaired = repair_split_lines_embedding(
-                    remaining_source,
-                    continuation_lines,
-                    self._get_llm_client(),
-                    embedding_provider=self._embedding_provider,
-                    embedding_model=self._embedding_model,
-                    confidence_threshold=self._hallucination_threshold,
-                )
-                if repaired is not None:
-                    logger.info(
-                        "  Repaired %s split line(s) in new continuation tail",
-                        excess,
-                    )
-                    continuation_lines = repaired
-
             return "\n".join(prefix_lines + continuation_lines)
 
         def generate_fn(prefix=None):
@@ -1426,27 +1465,72 @@ class NovelTranslator:
                         f"({error_attempt + 1}/{generation_error_retries})"
                     )
 
-        # Keep model-specific recovery self-contained. A fallback body must not
-        # silently call the primary model during verification.
-        verify_model_configs = [model_config]
+        # A primary body may use later configured models when its verifier is
+        # unavailable. A fallback body never calls an earlier model, so model
+        # recovery remains monotonic while verification remains available.
+        body_models = self._get_body_model_configs()
+        selected_identity = (
+            model_config.get("provider"),
+            model_config.get("model"),
+        )
+        selected_index = next(
+            (
+                index
+                for index, candidate in enumerate(body_models)
+                if (
+                    candidate.get("provider"),
+                    candidate.get("model"),
+                ) == selected_identity
+            ),
+            len(body_models),
+        )
+        verify_model_configs = (
+            body_models[selected_index:]
+            if selected_index < len(body_models)
+            else [model_config]
+        )
 
-        # One recovery stage: generate → verify → continue/complete.
-        translated = None
-        if existing_translation is not None:
-            translated = existing_translation.strip()
-            fixed_existing, existing_action = verify_translation(
+        def verify_body(text, first_chunk):
+            nonlocal completion_tail_rejected
+            completion_tail_rejected = False
+            fixed, action = verify_translation(
                 source_text=source_text,
-                translated_text=translated,
+                translated_text=text,
                 llm_client=self._get_llm_client(),
                 model_configs=verify_model_configs,
-                is_first_chunk=True,
+                is_first_chunk=first_chunk,
                 embedding_provider=self._embedding_provider,
                 embedding_model=self._embedding_model,
                 hallucination_threshold=self._hallucination_threshold,
                 strip_model_configs=self._strip_model_configs,
             )
+            if action == "complete":
+                # A model instruction must not masquerade as the chapter ending
+                # on either ordinary completion or alignment recovery.
+                source_last = [line for line in source_text.splitlines() if line.strip()][-1]
+                target_last = [line for line in (fixed or "").splitlines() if line.strip()][-1]
+                if _check_preamble(source_last, target_last, self._get_llm_client(),
+                                   [model_config]) != "translation":
+                    completion_tail_rejected = True
+                    return fixed, "retry"
+            return fixed, action
+
+        # One recovery stage: generate → verify → continue/complete.
+        translated = None
+        if existing_translation is not None:
+            translated = existing_translation.strip()
+            try:
+                fixed_existing, existing_action = verify_body(translated, True)
+            except VerificationUnavailableError as exc:
+                if exc.__cause__ is not None:
+                    raise exc.__cause__
+                logger.warning(
+                    "  Existing translation could not be certified in this "
+                    "recovery stage"
+                )
+                return TranslationOutcome("", "rejected")
             if existing_action == "complete":
-                return fixed_existing or "", False
+                return TranslationOutcome(fixed_existing or "", "complete")
             if existing_action == "continue" and fixed_existing:
                 translated = fixed_existing
                 best_verified_prefix = fixed_existing
@@ -1458,7 +1542,7 @@ class NovelTranslator:
                     logger.warning(
                         "  Translation generation retries exhausted; preserving verified prefix"
                     )
-                    return translated, True
+                    return TranslationOutcome(translated, "verified_partial")
                 if continuation:
                     translated = append_continuation(translated, continuation)
                 logger.info(
@@ -1479,22 +1563,68 @@ class NovelTranslator:
                 logger.warning(
                     "  Translation generation retries exhausted before producing a prefix"
                 )
-                return "", True
+                return TranslationOutcome("", "rejected")
             init_lines = len([line for line in translated.splitlines() if line.strip()])
             logger.info(f"  Initial translation: {init_lines} lines")
 
         for cont_round in range(max_continuations + 1):
-            fixed_text, action = verify_translation(
-                source_text=source_text,
-                translated_text=translated,
-                llm_client=self._get_llm_client(),
-                model_configs=verify_model_configs,
-                is_first_chunk=(cont_round == 0),
-                embedding_provider=self._embedding_provider,
-                embedding_model=self._embedding_model,
-                hallucination_threshold=self._hallucination_threshold,
-                strip_model_configs=self._strip_model_configs,
-            )
+            try:
+                fixed_text, action = verify_body(translated, cont_round == 0)
+                if completion_tail_rejected and not clean_completion_retry_attempted:
+                    # The body may already reach the ending despite an internal
+                    # omission. Reusing that prefix only asks for nonexistent text.
+                    clean_completion_retry_attempted = True
+                    logger.warning("  Invalid completion tail; retrying from clean context")
+                    try:
+                        translated = generate_with_retries(prefix=None)
+                    except _NovelGenerationRetriesExhausted:
+                        return TranslationOutcome(
+                            best_verified_prefix,
+                            "verified_partial" if best_verified_prefix else "rejected",
+                        )
+                    best_verified_prefix = ""
+                    alignment_repair_attempted = False
+                    fixed_text, action = verify_body(translated, True)
+                prefix_lines = len((fixed_text or "").splitlines())
+                previous_lines = len(best_verified_prefix.splitlines())
+                if (
+                    action == "continue"
+                    and best_verified_prefix
+                    and prefix_lines <= previous_lines
+                    and not alignment_repair_attempted
+                ):
+                    # A stalled prefix can mean internal paragraph merges,
+                    # even when the chapter's ending has already been translated.
+                    alignment_repair_attempted = True
+                    logger.info("  Continuation stalled; repairing paragraph alignment")
+                    candidate = self._repair_line_alignment(
+                        unit, source_text, translated, model_config
+                    )
+                    if candidate:
+                        repaired_text, repaired_action = verify_body(candidate, True)
+                        if repaired_action in ("complete", "continue"):
+                            translated = candidate
+                            fixed_text, action = repaired_text, repaired_action
+                            reset_history_to_verified_prefix(repaired_text)
+                        else:
+                            return TranslationOutcome(best_verified_prefix, "verified_partial")
+                    else:
+                        # Do not turn an unresolved internal alignment error
+                        # back into requests for a nonexistent chapter tail.
+                        return TranslationOutcome(best_verified_prefix, "verified_partial")
+            except VerificationUnavailableError as exc:
+                if exc.__cause__ is not None:
+                    raise exc.__cause__
+                logger.warning(
+                    "  Verifier unavailable for this recovery stage; "
+                    "rejecting unverified output"
+                )
+                if best_verified_prefix:
+                    return TranslationOutcome(
+                        best_verified_prefix,
+                        "verified_partial",
+                    )
+                return TranslationOutcome("", "rejected")
 
             if action == "complete":
                 src_n = len([line for line in source_text.splitlines() if line.strip()])
@@ -1503,7 +1633,7 @@ class NovelTranslator:
                     f"  Lines: {src_n} source → {tl_n} translated "
                     f"(diff={tl_n - src_n:+d})"
                 )
-                return fixed_text, False
+                return TranslationOutcome(fixed_text, "complete")
 
             if action == "continue":
                 raw_translated = translated
@@ -1521,7 +1651,10 @@ class NovelTranslator:
                     logger.warning(
                         "  Translation generation retries exhausted; preserving verified prefix"
                     )
-                    return translated or "", True
+                    return TranslationOutcome(
+                        translated or "",
+                        "verified_partial" if translated else "rejected",
+                    )
                 continuation_lines = len(
                     [line for line in continuation.splitlines() if line.strip()]
                 )
@@ -1536,12 +1669,18 @@ class NovelTranslator:
                 continue
 
             logger.warning("  Verifier rejected this recovery stage")
-            if existing_translation is not None:
-                return best_verified_prefix, True
-            return fixed_text or translated or "", True
+            if best_verified_prefix:
+                return TranslationOutcome(
+                    best_verified_prefix,
+                    "verified_partial",
+                )
+            return TranslationOutcome("", "rejected")
 
         tl_n = len([l for l in (translated or "").splitlines() if l.strip()])
         logger.warning(
             f"  Exhausted {max_continuations} continuations ({tl_n} lines)"
         )
-        return best_verified_prefix or translated or "", True
+        return TranslationOutcome(
+            best_verified_prefix,
+            "verified_partial" if best_verified_prefix else "rejected",
+        )

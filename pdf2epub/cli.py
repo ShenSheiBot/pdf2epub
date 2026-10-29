@@ -41,6 +41,26 @@ def refine_command(args):
     # Configure file logging
     configure_logging(book_title, "refine")
 
+    if getattr(args, "workspace_agent", False):
+        from pdf2epub.processors.workspace_preparer import run_workspace_prepare
+        settings = config.get("refine", {}).get("workspace_agent", {})
+        try:
+            result = run_workspace_prepare(
+                book_dir=Path("output") / book_title,
+                model=getattr(args, "workspace_agent_model", None)
+                      or settings.get("model", "gpt-6.1-sol"),
+                resume=args.resume,
+                codex_binary=settings.get("codex_binary", "codex"),
+                pdf_path=Path(args.input) if args.input else None,
+            )
+        except KeyboardInterrupt:
+            return 130
+        except Exception as exc:
+            logger.error(f"Workspace book preparation failed: {exc}")
+            return 1
+        logger.success(f"Workspace book prepared: {result['completed']} chapters")
+        return 0
+
     # Get refine config
     refine_config = config.get('refine', {})
     max_tokens = args.max_tokens or refine_config.get('max_tokens', 8000)
@@ -1283,6 +1303,14 @@ RECOMMENDED WORKFLOW / 推荐工作流 (uses toc_tree.json):
         type=int,
         default=None,
         help="Maximum tokens per unit (default: from config or 8000)"
+    )
+    refine_parser.add_argument(
+        "--workspace-agent", action="store_true",
+        help="Prepare structure and polished chapters together in one resumable Codex workspace"
+    )
+    refine_parser.add_argument(
+        "--workspace-agent-model",
+        help="Workspace preparation model (default: gpt-6.1-sol)"
     )
     refine_parser.set_defaults(func=refine_command)
     

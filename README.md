@@ -249,6 +249,31 @@ uv run pdf2epub refine
 - `--resume`: 从上次中断处继续
 - `--max-tokens`: 每个单元的最大 token 数
 
+#### 可选：一个工作区 agent 完成结构整理和润色
+
+完成全书页级 OCR 后，可以把 `pages/`、原 PDF 和图片交给一个普通 Codex
+会话，自主完成分章、跨页衔接、脚注整理及 OCR 清理：
+
+```bash
+uv run pdf2epub refine --workspace-agent --workspace-agent-model gpt-6.1-sol
+
+# 中断后恢复同一会话和保留的工作目录
+uv run pdf2epub refine --workspace-agent --workspace-agent-model gpt-6.1-sol --resume
+
+# 直接使用整理后的结果；这条路径已完成 polish
+uv run pdf2epub translate --target-language Chinese
+uv run pdf2epub build-epub --translated
+```
+
+该路径允许 agent 自行选择 Python、搜索、局部读页、PDF 渲染和裁剪方法。
+输出沿用 `toc_tree.json`、章节 Markdown 和 `polished_markdown/validated/`，
+翻译与构建命令继续使用这些原生文件。会话、工作目录和 token 用量保存在
+`workspace_prepare/`。普通 `refine` 继续使用原有结构分析流程。
+
+`refine --workspace-agent` 同时完成结构与润色；下文的
+`polish --workspace-agent` 用于已有章节文件的统一润色。详细接口、恢复与
+成本比较口径见 [完整工作区整理](docs/workspace-preparation.md)。
+
 #### 步骤 3: 内容润色
 ```bash
 uv run pdf2epub polish

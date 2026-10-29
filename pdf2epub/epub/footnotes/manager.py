@@ -660,7 +660,23 @@ class FootnoteManager:
             occurrence_num = 1
 
         fn_id = self._footnote_definition_id(key, occurrence_num)
-        return self._definition_html(fn_id, key, content, "")
+        backref_html = ""
+        refs = sorted(
+            self.scanner.references.get(key, []),
+            key=lambda ref: (self._chapter_sort_key(ref.chapter), ref.line_num),
+        )
+        if 1 <= occurrence_num <= len(refs):
+            ref = refs[occurrence_num - 1]
+            display_key = ref.original_key or ref.key
+            ref_in_file = sum(
+                candidate.chapter == ref.chapter
+                and (candidate.original_key or candidate.key) == display_key
+                for candidate in refs[:occurrence_num]
+            )
+            fnref_id = self._fnref_id(ref.chapter, display_key, ref_in_file)
+            backref_link = f"{self.get_html_filename(ref.chapter)}#{fnref_id}"
+            backref_html = self._backref_html(backref_link, key)
+        return self._definition_html(fn_id, key, content, backref_html)
 
     def _section_definition_id(self, scope_unit_id: str, key: str, occurrence_num: int) -> str:
         return self._footnote_definition_id(key, occurrence_num, scope_unit_id)

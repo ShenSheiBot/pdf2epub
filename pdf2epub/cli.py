@@ -843,6 +843,7 @@ def _convert_txt_to_xhtml(units, translated_dir, xhtml_dir, parser):
 
     from pdf2epub.html_translation.compressor import HTMLCompressor
     from pdf2epub.html_translation.novel_extractor import NovelExtractor
+    from pdf2epub.html_translation.novel_ruby import NovelRubyRestorer
 
     IMAGE_PATTERN = r'\[Image:\s*([^\]]+)\]'
 
@@ -941,6 +942,11 @@ def _convert_txt_to_xhtml(units, translated_dir, xhtml_dir, parser):
             content = content.decode('utf-8')
         css_content += content + "\n"
 
+    import json
+
+    glossary_path = translated_dir.parent / "glossary_store.json"
+    glossary = json.loads(glossary_path.read_text(encoding="utf-8")) if glossary_path.exists() else {}
+    ruby_restorer = NovelRubyRestorer(glossary)
     compressor = HTMLCompressor()
     extractor = NovelExtractor(parser)
     xhtml_dir.mkdir(parents=True, exist_ok=True)
@@ -1014,6 +1020,7 @@ def _convert_txt_to_xhtml(units, translated_dir, xhtml_dir, parser):
             )
 
         xhtml = compressor.decompress('\n'.join(prepared_lines), mapping)
+        xhtml = ruby_restorer.restore(raw_xhtml, xhtml, source_lines, translated_lines)
 
         # Use the original XHTML filename
         if unit.source_href:

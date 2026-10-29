@@ -54,6 +54,11 @@ uv run pdf2epub build-html-epub
 1. **translate-novel**：逐章翻译，自动提取/维护术语表，embedding验证对齐
 2. **build-novel-epub**：从翻译文本重建 EPUB（支持部分翻译）
 
+重建时会自动恢复 ruby 注释：当原文同一行的 ruby 数量与译文括号数量一致时，
+按出现顺序配对，适用于英文、日文读音和中文别称。底字优先参考书籍词表，
+其余按原文底字长度近似匹配，允许少量边界偏移。数量不一致的行保留括号。
+此步骤只调整 EPUB 排版，翻译文本和翻译进度保持原样；已有译文可直接重建。
+
 ```bash
 # 轻小说翻译示例
 uv run pdf2epub translate-novel -i novel.epub -c config.yaml

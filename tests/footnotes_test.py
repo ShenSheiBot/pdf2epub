@@ -481,3 +481,15 @@ def test_reference_before_colon_and_hyphenated_key(tmp_path, key):
     report = inspect_footnote_graph(rendered)
     assert report["forward_hrefs"] == 1
     assert report["backref_hrefs"] == 1
+
+@pytest.mark.parametrize("global_mode", [False, True])
+def test_preserved_first_heading_notes_keep_backlinks(tmp_path: Path, global_mode):
+    body = tmp_path / "chapter_1.md"
+    body.write_text("# Before[^title-note] and after\n\nBody.\n\n[^title-note]: Definition.\n", encoding="utf-8")
+    entry = _entry("chapter_1", body)
+    entry["title"] = "Before and after"
+    manager = FootnoteManager(tmp_path, auto_global=global_mode, epub_structure=[entry])
+    html = _render([entry], manager)
+    report = validate_footnote_graph(html)
+    assert report["forward_hrefs"] == 1
+    assert report["backref_hrefs"] == 1

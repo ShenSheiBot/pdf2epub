@@ -785,7 +785,7 @@ class TestGlossaryE2E:
         # recall should match 島崎蒼 (key in source)
         recalled = mgr2.recall(ch2_source)
         assert "岛崎苍" in recalled
-        assert "俺" in recalled  # alias included in recall
+        assert "俺" not in recalled  # source-absent aliases are not recalled
 
         # Ch2 extraction — no shared aliases between entries
         # 俺 only in 島崎, 弥生 only in 高千穂弥生, 委員長 only in 高千穂弥生
@@ -1002,27 +1002,26 @@ class TestVerifierIntegration:
             output_dir=tmp_path,
         )
 
-        # Mock _stream_with_token_cutoff (translation)
-        translator._stream_with_token_cutoff = MagicMock(return_value=translated_text)
+        translator._generate_with_model_config = MagicMock(return_value=translated_text)
 
-        # Mock LLM client for verifier (preamble: translation, tail: A)
+        # Mock verifier: opening translation, aligned tail, closing translation
         mock_llm = MagicMock()
-        mock_llm.generate.side_effect = ["translation", "A"]
+        mock_llm.generate.side_effect = ["translation", "A", "translation"]
         translator._llm_client = mock_llm
 
         from pdf2epub.html_translation.novel_extractor import NovelUnit
         unit = NovelUnit(spine_index=0, file_name="test_ch", text_path=source_path, has_content=True)
 
-        result, _exhausted = translator._run_translation(unit, source_text, "")
+        outcome = translator._run_translation(unit, source_text, "")
 
         # Should complete successfully
-        assert result is not None
-        result_lines = [l for l in result.splitlines() if l.strip()]
+        assert outcome.failed is False
+        result_lines = [l for l in outcome.text.splitlines() if l.strip()]
         assert len(result_lines) == 20
 
-        # Verify: 1 translation call + 2 verifier calls (preamble + tail)
-        assert translator._stream_with_token_cutoff.call_count == 1
-        assert mock_llm.generate.call_count == 2
+        # Verify opening classification, alignment, and closing classification
+        assert translator._generate_with_model_config.call_count == 1
+        assert mock_llm.generate.call_count == 3
 
 
     def test_run_translation_preamble_removed(self, tmp_path):
@@ -1044,21 +1043,22 @@ class TestVerifierIntegration:
                            "models": [{"provider": "anthropic", "model": "test"}]},
         }
         translator = NovelTranslator(config=config, book_title="test", output_dir=tmp_path)
-        translator._stream_with_token_cutoff = MagicMock(return_value=translated_text)
+        translator._generate_with_model_config = MagicMock(return_value=translated_text)
 
         # Preamble check: line 1 = meta-comment, line 2 = translation
-        # Tail check: A
+        # Tail alignment: A; closing classification: translation
         mock_llm = MagicMock()
-        mock_llm.generate.side_effect = ["meta-comment", "translation", "A"]
+        mock_llm.generate.side_effect = ["meta-comment", "translation", "A", "translation"]
         translator._llm_client = mock_llm
 
         from pdf2epub.html_translation.novel_extractor import NovelUnit
         unit = NovelUnit(spine_index=0, file_name="test_ch", text_path=source_path, has_content=True)
 
-        result, _exhausted = translator._run_translation(unit, source_text, "")
+        outcome = translator._run_translation(unit, source_text, "")
 
-        assert "以下是翻译" not in result
-        result_lines = [l for l in result.splitlines() if l.strip()]
+        assert outcome.failed is False
+        assert "以下是翻译" not in outcome.text
+        result_lines = [l for l in outcome.text.splitlines() if l.strip()]
         assert len(result_lines) == 10
 
 
@@ -1084,6 +1084,111 @@ class TestNovelUnitV4:
 # ─── CLI Contract ───
 
 class TestCLIContract:
+    def test_unresolved_translation_returns_error_without_building(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        import argparse
+        monkeypatch.chdir(tmp_path)
+        _create_minimal_epub(tmp_path / "test.epub")
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            'title: "test"\ncredentials:\n  providers: {}\n'
+            'translation:\n  models:\n'
+            '    - provider: fake\n      model: fake-model\n',
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.builder.HTMLEpubPipeline.translate_metadata",
+            lambda *args, **kwargs: {"translated_title": "测试", "toc": []},
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.glossary_manager.GlossaryManager.load",
+            lambda self: None,
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.novel_translator.NovelTranslator.translate_all",
+            lambda self, units: {"unresolved": 1},
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.builder.HTMLEpubBuilder.build",
+            lambda self: (_ for _ in ()).throw(
+                AssertionError("unresolved translation must not build")
+            ),
+        )
+
+        from pdf2epub.cli import translate_novel_command
+        args = argparse.Namespace(
+            config=str(config_path),
+            input=str(tmp_path / "test.epub"),
+            source_language="Japanese",
+            target_language="Chinese",
+            resume=False,
+            limit=None,
+            glossary=None,
+            skip_build=False,
+            retranslate=None,
+        )
+
+        assert translate_novel_command(args) == 1
+
+    def test_failed_retranslation_preserves_existing_body(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        import argparse
+        from pdf2epub.html_translation.novel_translator import TranslationOutcome
+
+        monkeypatch.chdir(tmp_path)
+        _create_minimal_epub(tmp_path / "test.epub")
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            'title: "test"\ncredentials:\n  providers: {}\n'
+            'translation:\n  models:\n'
+            '    - provider: fake\n      model: fake-model\n',
+            encoding="utf-8",
+        )
+        translated_dir = tmp_path / "output" / "test" / "translated_novel"
+        translated_dir.mkdir(parents=True)
+        existing = translated_dir / "000_ch1.txt"
+        existing.write_text("既有译文", encoding="utf-8")
+
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.builder.HTMLEpubPipeline.translate_metadata",
+            lambda *args, **kwargs: {"translated_title": "测试", "toc": []},
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.glossary_manager.GlossaryManager.load",
+            lambda self: None,
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.glossary_manager.GlossaryManager.recall",
+            lambda self, source: "",
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.novel_translator.NovelTranslator.retranslate_unit",
+            lambda *args, **kwargs: TranslationOutcome("拒绝输出", "rejected"),
+        )
+
+        from pdf2epub.cli import translate_novel_command
+        args = argparse.Namespace(
+            config=str(config_path),
+            input=str(tmp_path / "test.epub"),
+            source_language="Japanese",
+            target_language="Chinese",
+            resume=False,
+            limit=None,
+            glossary=None,
+            skip_build=False,
+            retranslate=0,
+        )
+
+        assert translate_novel_command(args) == 1
+        assert existing.read_text(encoding="utf-8") == "既有译文"
+
     def test_missing_input_returns_error(self, tmp_path, monkeypatch):
         import argparse
         monkeypatch.chdir(tmp_path)
@@ -1304,7 +1409,6 @@ class TestUnifiedLLMTrace:
         # Allowed files (relative to pdf2epub/)
         allowed_files = {
             "utils/network_utils.py",           # The traced wrappers themselves
-            "html_translation/novel_translator.py",  # _stream_with_token_cutoff (has own trace)
         }
         # Files completely excluded from scan (OCR, tests, scripts)
         excluded_prefixes = {

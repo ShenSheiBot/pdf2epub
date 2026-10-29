@@ -333,7 +333,7 @@ class GlossaryManager:
                 continue
             # Check aliases (by Japanese key)
             for ja_key in _alias_ja_keys(entry.get("aliases", [])):
-                if ja_key in source_text:
+                if ja_key and ja_key in source_text:
                     matched.append((key, entry))
                     break
 
@@ -344,6 +344,8 @@ class GlossaryManager:
             desc = entry.get("description", "")
             lines.append(f"{key} → {zh}：{desc}")
             for a in _normalize_aliases(entry.get("aliases", [])):
+                if not a["ja"] or a["ja"] not in source_text:
+                    continue
                 if a["zh"]:
                     lines.append(f"  {a['ja']} → {a['zh']}")
                 else:
@@ -722,23 +724,9 @@ class GlossaryManager:
           assistant1: translated_text
           user2: extraction instruction
         """
-        # Build existing entries section for context
-        existing_section = ""
-        if self.store:
-            existing_lines = []
-            for key, entry in self.store.items():
-                zh = entry.get("zh_name", "")
-                aliases = _normalize_aliases(entry.get("aliases", []))
-                desc = entry.get("description", "")
-                alias_strs = [f"{a['ja']}→{a['zh']}" if a["zh"] else a["ja"] for a in aliases]
-                existing_lines.append(
-                    f"{key} → {zh} (aliases: {', '.join(alias_strs)}): {desc}"
-                )
-            existing_section = (
-                "已有术语表（供参考，可更新）：\n"
-                + "\n".join(existing_lines)
-                + "\n\n"
-            )
+        # The cached translation prefix already carries recalled terms and
+        # previous-chapter context. Do not append the entire growing store.
+        existing_section = "" if translation_system_prompt else self.recall(source_text)
 
         # Build extraction instruction (without source/translated — those go in message prefix)
         extraction_instruction = GLOSSARY_EXTRACT_PROMPT.format(

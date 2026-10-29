@@ -304,9 +304,9 @@ class FootnoteManager:
         Remove references from raw first headings that build_epub will replace.
 
         build_epub replaces the first heading in the first part of each unit with
-        the TOC title before markdown conversion. A footnote marker present only
-        in that raw heading therefore never creates a fnref anchor in the final
-        HTML, and must not participate in occurrence mapping or backrefs.
+        the TOC title before markdown conversion, except when its text matches
+        after removing note markers. Only discarded markers must be excluded
+        from occurrence mapping and backrefs.
         """
         if not self.epub_structure:
             return False
@@ -328,6 +328,10 @@ class FootnoteManager:
 
                     for line_idx, line in enumerate(lines[:3], 1):
                         if line.strip().startswith('#'):
+                            raw_title = re.sub(r'^#{1,6}\s*', '', line).strip()
+                            plain_title = re.sub(r'\[\^[^]\n]+\]', '', raw_title)
+                            if plain_title == entry.get('title', ''):
+                                break
                             raw_keys = set(re.findall(r'\[\^([\w-]+)\]', line))
                             title_keys = set(re.findall(r'\[\^([\w-]+)\]', entry.get('title', '')))
                             for key in raw_keys - title_keys:

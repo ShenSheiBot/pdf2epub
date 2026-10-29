@@ -318,6 +318,7 @@ def preprocess_markdown(
             markdown_content = markdown_content.replace(f']({original_name})', f']({new_name})')
             markdown_content = markdown_content.replace(f'](../{original_name})', f'](../{new_name})')
             markdown_content = markdown_content.replace(f'](../images/{original_name})', f'](../images/{new_name})')
+            markdown_content = markdown_content.replace(f'](../../images/{original_name})', f'](../images/{new_name})')
             markdown_content = markdown_content.replace(f'](images/{original_name})', f'](images/{new_name})')
 
     # Then, convert markdown images inside HTML tags (like <figure>) to HTML img tags

@@ -328,8 +328,8 @@ class FootnoteManager:
 
                     for line_idx, line in enumerate(lines[:3], 1):
                         if line.strip().startswith('#'):
-                            raw_keys = set(re.findall(r'\[\^(\w+)\](?!:)', line))
-                            title_keys = set(re.findall(r'\[\^(\w+)\](?!:)', entry.get('title', '')))
+                            raw_keys = set(re.findall(r'\[\^([\w-]+)\]', line))
+                            title_keys = set(re.findall(r'\[\^([\w-]+)\]', entry.get('title', '')))
                             for key in raw_keys - title_keys:
                                 suppressed_positions.add((first_part.stem, line_idx, key))
                             break
@@ -709,7 +709,7 @@ class FootnoteManager:
                 return token
             return html.escape(token, quote=False)
 
-        safe_content = re.sub(r"<[^<>]*>", escape_unknown_tag, content)
+        safe_content = re.sub(r"<[^<>]*>|<", escape_unknown_tag, content)
         return (
             f'<div class="footnote-def" id="{fn_id}">\n'
             f'<p><strong>[{key}]:</strong> {safe_content}{backref_html}</p>\n'

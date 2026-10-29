@@ -450,3 +450,29 @@ def test_graph_inspection_allows_explicit_unlinked_reference() -> None:
     assert report["unlinked_sup_count"] == 1
     assert report["forward_broken_count"] == 0
     assert report["backref_broken_count"] == 0
+
+
+def test_definition_escapes_bare_etymological_less_than():
+    from xml.etree import ElementTree
+    from pdf2epub.epub.footnotes.manager import FootnoteManager
+
+    manager = FootnoteManager.__new__(FootnoteManager)
+    result = manager._definition_html(
+        "fn-n1", "n1", "origen < <em>fulgor</em>; cabo < lat. caput", ""
+    )
+    root = ElementTree.fromstring(result)
+    assert "origen < fulgor; cabo < lat. caput" in "".join(root.itertext())
+    assert root.find("p/em") is not None
+
+
+@pytest.mark.parametrize("key", ["n37", "indice-6-2"])
+def test_reference_before_colon_and_hyphenated_key(tmp_path, key):
+    chapter = tmp_path / "chapter_1.md"
+    chapter.write_text(f"# Chapter\n\nprose[^{key}]: explanation\n\n[^{key}]: Note.\n")
+    structure = [_entry("chapter_1", chapter)]
+    manager = FootnoteManager(tmp_path, epub_structure=structure)
+    rendered = _render(structure, manager)
+    assert f"[^{key}]" not in rendered["chapter_1.html"]
+    report = inspect_footnote_graph(rendered)
+    assert report["forward_hrefs"] == 1
+    assert report["backref_hrefs"] == 1

@@ -46,6 +46,12 @@ class HTMLCompressor:
     # Types that need translation (have content to translate)
     TRANSLATABLE_TYPES = {'naked', 'block', 'inline', 'inline_run'}
 
+    # MathML is source structure, not prose. Keep each formula out of the
+    # model context and put it back byte-for-byte during decompression. A
+    # small placeholder remains in the translation unit so its position among
+    # surrounding prose is still covered by the existing tag validator.
+    PROTECTED_PLACEHOLDER_TAG = 'math-preserve'
+
     def _parse_html(self, html: str):
         """Parse HTML string, handling XML declarations properly.
 
@@ -333,6 +339,19 @@ class HTMLCompressor:
 
         tag_name = elem.tag
 
+        if self._is_protected_subtree(elem):
+            units.append('')
+            mapping.append({
+                'type': 'static_html',
+                'content': etree.tostring(
+                    elem,
+                    encoding='unicode',
+                    method='xml',
+                    with_tail=False,
+                ),
+            })
+            return
+
         # Handle void elements
         if tag_name in self.VOID_ELEMENTS:
             units.append('')  # Empty placeholder
@@ -454,6 +473,9 @@ class HTMLCompressor:
 
     def _is_single_chain(self, elem) -> bool:
         """Check if element has single-chain nesting (each level has one meaningful child)."""
+        if self._is_protected_subtree(elem):
+            return False
+
         children = list(elem)
 
         # Filter out empty text-only situations
@@ -727,6 +749,26 @@ class HTMLCompressor:
         mapping: List[Dict] = []
         i = 0
 
+        protected_content: Dict[str, str] = {}
+        for el in list(root.iter()):
+            if el is root or not self._is_protected_subtree(el):
+                continue
+            parent = el.getparent()
+            if parent is None:
+                continue
+            placeholder = etree.Element(self.PROTECTED_PLACEHOLDER_TAG)
+            protected_id = str(len(protected_content))
+            placeholder.set('data-pdf2epub-protected', protected_id)
+            placeholder.tail = el.tail
+            el.tail = None
+            protected_content[protected_id] = etree.tostring(
+                el,
+                encoding='unicode',
+                method='xml',
+                with_tail=False,
+            )
+            parent.replace(el, placeholder)
+
         for el in root.iter():
             if el is root:
                 continue
@@ -734,11 +776,16 @@ class HTMLCompressor:
             # which causes json.dump to fail mid-write and truncate mapping files
             if not isinstance(el.tag, str):
                 continue
-            mapping.append({
+            attrs = dict(el.attrib)
+            protected_id = attrs.pop('data-pdf2epub-protected', None)
+            entry = {
                 "index": i,
                 "tag": el.tag,
-                "attrs": dict(el.attrib)
-            })
+                "attrs": attrs,
+            }
+            if protected_id is not None:
+                entry["static_html"] = protected_content[protected_id]
+            mapping.append(entry)
             el.attrib.clear()
             i += 1
 
@@ -785,10 +832,43 @@ class HTMLCompressor:
                 for el, m in zip(elements, attr_map):
                     el.attrib.clear()
                     el.attrib.update(m["attrs"])
-                return self._serialize_fragment(root)
+                restored = self._serialize_fragment(root)
+                return self._restore_protected_subtrees(restored, attr_map)
 
         # 步骤 4：不匹配 → 尝试局部降级
+        if any(m.get('static_html') for m in attr_map):
+            raise ValueError(
+                "Protected MathML placeholder mismatch during decompression"
+            )
         return self._partial_restore_attrs(normalized, attr_map, len(elements))
+
+    def _restore_protected_subtrees(self, html: str, attr_map: List[Dict]) -> str:
+        """Replace validated placeholders with their untouched MathML."""
+        placeholder = re.compile(
+            rf'<{self.PROTECTED_PLACEHOLDER_TAG}(?:\s*/>|></{self.PROTECTED_PLACEHOLDER_TAG}>)'
+        )
+        restored = html
+        for item in attr_map:
+            static_html = item.get('static_html')
+            if not static_html:
+                continue
+            restored, count = placeholder.subn(
+                lambda _match, value=static_html: value,
+                restored,
+                count=1,
+            )
+            if count != 1:
+                raise ValueError(
+                    "Protected MathML placeholder missing during decompression"
+                )
+        return restored
+
+    @staticmethod
+    def _is_protected_subtree(elem) -> bool:
+        """Return whether an element is an opaque MathML formula root."""
+        if not isinstance(elem, etree._Element) or not isinstance(elem.tag, str):
+            return False
+        return etree.QName(elem).localname.lower() == 'math'
 
     def _partial_restore_attrs(self, html: str, attr_map: List[Dict], actual_count: int) -> str:
         """

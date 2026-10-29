@@ -15,7 +15,7 @@ from pathlib import Path
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 XLINK_NAMESPACE = "http://www.w3.org/1999/xlink"
 ID_MARKER = "PDF2EPUBMATHID-"
-RENDERER_VERSION = "latex-svg-v4"
+RENDERER_VERSION = "latex-svg-v5"
 TOOL_TIMEOUT_SECONDS = 60
 
 _ALLOWED_SVG_ATTRIBUTES = {
@@ -274,23 +274,55 @@ class LatexSvgRenderer:
         }
         use_tag = f"{{{SVG_NAMESPACE}}}use"
         defs_tag = f"{{{SVG_NAMESPACE}}}defs"
+        def resolve_glyph(use_element: ET.Element) -> tuple[ET.Element, str]:
+            """Resolve dvisvgm's possibly nested ``use`` chain to one path."""
+            transforms: list[str] = []
+            current = use_element
+            visited: set[int] = set()
+
+            while current.tag == use_tag:
+                current_identity = id(current)
+                if current_identity in visited:
+                    raise MathRenderingError(
+                        "dvisvgm SVG contained a cyclic glyph reference"
+                    )
+                visited.add(current_identity)
+
+                transform = current.get("transform")
+                if transform:
+                    transforms.append(transform)
+
+                x = current.get("x", "0")
+                y = current.get("y", "0")
+                if x != "0" or y != "0":
+                    transforms.append(f"translate({x} {y})")
+
+                href = current.get(f"{{{XLINK_NAMESPACE}}}href") or current.get(
+                    "href"
+                )
+                current = elements_by_id.get(
+                    href[1:] if href and href.startswith("#") else ""
+                )
+                if current is None:
+                    raise MathRenderingError(
+                        "dvisvgm SVG contained an unresolved glyph reference"
+                    )
+
+            if current.tag != f"{{{SVG_NAMESPACE}}}path":
+                raise MathRenderingError(
+                    "dvisvgm SVG contained an unsupported glyph reference"
+                )
+            return current, " ".join(transforms)
+
         for parent in list(root.iter()):
             for child_index, child in enumerate(list(parent)):
                 if child.tag != use_tag:
                     continue
-                href = child.get(f"{{{XLINK_NAMESPACE}}}href") or child.get("href")
-                target = elements_by_id.get(
-                    href[1:] if href and href.startswith("#") else ""
-                )
-                if target is None or target.tag != f"{{{SVG_NAMESPACE}}}path":
-                    raise MathRenderingError(
-                        "dvisvgm SVG contained an unsupported glyph reference"
-                    )
+                target, transform = resolve_glyph(child)
 
                 replacement = ET.Element(target.tag, {"d": target.get("d", "")})
-                x = child.get("x", "0")
-                y = child.get("y", "0")
-                replacement.set("transform", f"translate({x} {y})")
+                if transform:
+                    replacement.set("transform", transform)
                 replacement.tail = child.tail
                 parent.remove(child)
                 parent.insert(child_index, replacement)

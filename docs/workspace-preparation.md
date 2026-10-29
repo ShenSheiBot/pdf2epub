@@ -67,7 +67,10 @@ completeness findings and any repair work. Test a real slice before a full book.
 Keep common OCR cost separate from incremental preparation cost.
 
 Codex `turn.completed.usage` events and the state usage list represent the same
-measurements; count one source, including completed retry/resume turns. Pipeline
+measurements. Check the installed CLI's counter semantics: session-cumulative
+reports use the final counter per session, with counter differences for individual
+retry/resume turns. Summing cumulative reports double-counts earlier work. Count
+one source and preserve all reports for auditing. Pipeline
 API traces and whole-agent metrics have different coverage, so avoid adding the
 same request twice. Preserve missing usage as missing. Failed calls may consume
 resources even when their final usage is unavailable.

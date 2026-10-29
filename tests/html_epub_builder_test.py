@@ -278,3 +278,149 @@ def test_html_translator_google_agent_uses_provider_module(
 
     assert model[0:2] == ("model", "gemini-test")
     assert model[2][0] == "provider"
+
+
+def test_html_translator_k3_agent_reuses_matching_anthropic_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pdf2epub.core.whole import model_factory
+
+    monkeypatch.chdir(tmp_path)
+    observed = {}
+
+    def fake_create_anthropic_model(model_name, *, api_key, base_url, settings):
+        observed.update(
+            model_name=model_name,
+            api_key=api_key,
+            base_url=base_url,
+            settings=settings,
+        )
+        return "k3-agent"
+
+    monkeypatch.setattr(
+        model_factory,
+        "create_anthropic_model",
+        fake_create_anthropic_model,
+    )
+    processor = HTMLTranslateProcessor(
+        config={
+            "credentials": {
+                "providers": {
+                    "anthropic": {
+                        "type": "anthropic",
+                        "api_key": "test-key",
+                        "base_url": "https://example.invalid",
+                    },
+                    "gemini": {"type": "google"},
+                }
+            },
+            "translation": {
+                "models": [{"provider": "anthropic", "model": "k3-256k"}]
+            },
+            "html_translation": {"agent_model": "k3-256k"},
+        },
+        book_title="Test Book",
+    )
+
+    assert processor._get_agent_model() == "k3-agent"
+    assert observed == {
+        "model_name": "k3-256k",
+        "api_key": "test-key",
+        "base_url": "https://example.invalid",
+        "settings": {"max_tokens": 64000},
+    }
+
+
+def test_html_translator_summary_exposes_file_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    input_dir = tmp_path / "output" / "Test Book" / "compressed_units"
+    input_dir.mkdir(parents=True)
+    (input_dir / "chapter.md").write_text("Source", encoding="utf-8")
+    processor = HTMLTranslateProcessor(
+        config={"credentials": {"providers": {}}},
+        book_title="Test Book",
+        max_workers=1,
+    )
+    monkeypatch.setattr(
+        processor,
+        "_process_single_file",
+        lambda file_name: {
+            "file": file_name,
+            "status": "error",
+            "reason": "provider failed",
+        },
+    )
+
+    summary = processor.process_all_files()
+
+    assert summary["failed"] == 1
+    assert summary["error"] == "1 of 1 HTML files failed"
+
+
+def test_html_translator_disables_character_loop_guard_for_numeric_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pdf2epub.core.whole import runner
+
+    monkeypatch.chdir(tmp_path)
+    processor = HTMLTranslateProcessor(
+        config={"credentials": {"providers": {}}},
+        book_title="Test Book",
+    )
+    observed = {}
+
+    def fake_generate(**kwargs):
+        observed.update(kwargs)
+        return "translated"
+
+    processor.llm_client.generate = fake_generate
+    monkeypatch.setattr(processor, "_get_agent_model", lambda: "unused")
+    monkeypatch.setattr(
+        runner,
+        "run_agent_loop_sync",
+        lambda **kwargs: kwargs["generate_fn"](),
+    )
+    content = "Heading\n" + "\n".join(str(i % 10) for i in range(100))
+
+    assert processor._translate_with_agent_loop(content, "", "table", []) == "translated"
+    assert observed["streaming_repetition_max_period"] == 0
+
+
+def test_html_translator_resume_reuses_generated_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pdf2epub.core.whole import runner
+
+    monkeypatch.chdir(tmp_path)
+    processor = HTMLTranslateProcessor(
+        config={"credentials": {"providers": {}}},
+        book_title="Test Book",
+        resume=True,
+    )
+    recovery = (
+        tmp_path
+        / "output/Test Book/logs/agent_artifacts/chapter/originals/raw_output.txt"
+    )
+    recovery.parent.mkdir(parents=True)
+    recovery.write_text("<div>已有候选</div>\n", encoding="utf-8")
+    monkeypatch.setattr(
+        processor.llm_client,
+        "generate",
+        lambda **kwargs: pytest.fail("body translation should not be repeated"),
+    )
+    monkeypatch.setattr(processor, "_get_agent_model", lambda: "unused")
+    monkeypatch.setattr(
+        runner,
+        "run_agent_loop_sync",
+        lambda **kwargs: kwargs["generate_fn"](),
+    )
+
+    assert processor._translate_with_agent_loop(
+        "source", "", "chapter", []
+    ) == "<div>已有候选</div>\n"

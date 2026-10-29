@@ -4,10 +4,12 @@ import tomllib
 from pathlib import Path
 
 from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 
 
 def create_anthropic_model(
-    model_name: str, *, api_key: str, base_url: str | None = None
+    model_name: str, *, api_key: str, base_url: str | None = None,
+    settings: ModelSettings | None = None,
 ) -> Model:
     """Create an Anthropic model with prompt caching enabled."""
     from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -15,7 +17,7 @@ def create_anthropic_model(
     from .cached_anthropic_model import CachedAnthropicModel
 
     provider = AnthropicProvider(api_key=api_key, base_url=base_url)
-    return CachedAnthropicModel(model_name, provider=provider)
+    return CachedAnthropicModel(model_name, provider=provider, settings=settings)
 
 
 def create_configured_model(

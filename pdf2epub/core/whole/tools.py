@@ -19,6 +19,11 @@ from pydantic_ai import Agent
 from .sandbox import Sandbox
 
 
+def _nonempty_tool_result(result: str) -> str:
+    """Anthropic-compatible endpoints reject empty text tool results."""
+    return result if result else "(command completed successfully with no output)"
+
+
 def register_tools(agent: Agent, sandbox: Sandbox) -> None:
     """Register all six standard tools on a pydantic-ai agent."""
 
@@ -75,7 +80,7 @@ def register_tools(agent: Agent, sandbox: Sandbox) -> None:
         Use this for running python3, cat, grep, wc, and other shell commands.
         """
         t0 = time.time()
-        result = sandbox.execute(command)
+        result = _nonempty_tool_result(sandbox.execute(command))
         # Infer exit code from result text
         import re as _re
         exit_match = _re.search(r'\[exit code: (\d+)\]', result)

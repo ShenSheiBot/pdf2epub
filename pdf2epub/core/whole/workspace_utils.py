@@ -74,50 +74,6 @@ def check_tags(source_lines, translated_lines):
     return mismatches
 
 
-def repair_tags_from_source(source_line, translated_line):
-    """Repair a translated line to match source tag structure.
-
-    Strategy: extract plain text from translated line, then rebuild
-    using the source line's tag skeleton.
-
-    This is a safe fallback that preserves the translated text content
-    while ensuring tag structure matches exactly.
-    """
-    # Extract plain text from translated line
-    plain_text = re.sub(r'<[^>]+>', '', translated_line).strip()
-
-    # Extract tag skeleton from source line
-    parts = []
-    last_end = 0
-    text_positions = []
-    for m in re.finditer(r'<[^>]+>', source_line):
-        if m.start() > last_end:
-            text_positions.append(len(parts))
-            parts.append(source_line[last_end:m.start()])  # original text placeholder
-        parts.append(m.group(0))  # tag
-        last_end = m.end()
-    if last_end < len(source_line):
-        text_positions.append(len(parts))
-        parts.append(source_line[last_end:])
-
-    if not text_positions:
-        return translated_line  # No text in source, nothing to do
-
-    # Simple strategy: put all translated text in the first text position
-    for i, pos in enumerate(text_positions):
-        if i == 0:
-            parts[pos] = plain_text
-        else:
-            # Check if source text at this position is a number (like footnote)
-            orig_text = parts[pos].strip()
-            if orig_text.isdigit():
-                pass  # Keep the original number
-            else:
-                parts[pos] = ''  # Clear other text positions
-
-    return ''.join(parts)
-
-
 def merge_originals(originals_dir='originals'):
     """Extract and merge all translation outputs (raw + continuations).
     Returns list of translated lines."""

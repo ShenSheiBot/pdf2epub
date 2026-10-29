@@ -1,9 +1,35 @@
 from pathlib import Path
 from types import SimpleNamespace
+import json
 
 from lxml import etree
 
 from pdf2epub.cli import _convert_txt_to_xhtml
+
+
+def test_rebuild_automatically_restores_ruby_using_book_glossary(tmp_path):
+    from pdf2epub.html_translation.novel_extractor import NovelExtractor
+
+    original = '<html xmlns="http://www.w3.org/1999/xhtml"><body><p id="line">学习<ruby>次元扉<rt>ゲート</rt></ruby>。</p><p>通常。</p></body></html>'
+    source, _ = NovelExtractor(None)._convert_xhtml_to_text(original)
+    source_path = tmp_path / 'source.txt'
+    source_path.write_text(source)
+    translated = tmp_path / 'translated_novel'
+    translated.mkdir()
+    text = '学习次元之门（Dimension Gate）。\n普通（插话）。'
+    (translated / source_path.name).write_text(text)
+    (tmp_path / 'glossary_store.json').write_text(json.dumps({'gate': {'zh_name': '次元之门（Dimension Gate）'}}))
+    output = tmp_path / 'xhtml'
+    unit = SimpleNamespace(text_path=source_path, has_content=True, source_href='chapter.xhtml', file_name='chapter')
+    _convert_txt_to_xhtml([unit], translated, output, _ParserStub(original))
+    tree = etree.fromstring((output / 'chapter.xhtml').read_bytes())
+    rubies = tree.xpath('//*[local-name()="ruby"][*[local-name()="rt"][text()]]')
+    assert len(rubies) == 1
+    assert rubies[0].text == '次元之门'
+    assert rubies[0][0].text == 'Dimension Gate'
+    assert tree.xpath('//*[local-name()="p"]')[0].get('id') == 'line'
+    assert '普通（插话）。' in ''.join(tree.itertext())
+    assert (translated / source_path.name).read_text() == text
 
 
 class _ParserStub:

@@ -85,6 +85,7 @@ class FootnoteScanner:
                 # Definitions were handled above; a prose reference may precede a colon.
                 ref_matches = re.findall(r'\[\^([\w-]+)\]', line)
                 for key in ref_matches:
+                    original_key = key
                     # Handle special page-note format like [^197n67]
                     # Convert to just the note number (67) for matching with definitions
                     page_note_match = re.match(r'^(\d+)n(\d+)$', key)
@@ -95,7 +96,7 @@ class FootnoteScanner:
                     if key not in self.references:
                         self.references[key] = []
                     self.references[key].append(
-                        FootnoteReference(key, chapter_name, line_num)
+                        FootnoteReference(key, chapter_name, line_num, original_key)
                     )
 
         except Exception as e:

@@ -180,7 +180,10 @@ def test_global_occurrence_mapping_without_semantic_sections_is_valid(
 
     assert manager.notes_sections == []
     assert report["forward_hrefs"] == 2
-    assert report["backref_hrefs"] == 0
+    assert report["backref_hrefs"] == 2
+    html = _render(structure, manager)["chapter_2.html"]
+    assert 'href="chapter_1.html#fnref-chapter_1-1"' in html
+    assert 'href="chapter_1.html#fnref-chapter_1-1-2"' in html
 
 
 def test_repeated_notes_fragments_merge_into_hierarchical_semantic_scope(
@@ -347,6 +350,8 @@ def test_page_note_keys_preserve_display_while_using_normalized_definition(
 
     assert "[197n67]" in html_files["chapter_1.html"]
     assert report["forward_hrefs"] == 1
+    assert report["backref_hrefs"] == 1
+    assert 'href="chapter_1.html#fnref-chapter_1-197n67"' in html_files["chapter_2.html"]
 
 
 def test_replaced_source_heading_markers_do_not_create_phantom_backlinks(

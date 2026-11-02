@@ -42,13 +42,48 @@ def test_glossary_longest_suffix_and_multiple_annotations_preserve_escaping():
     assert ''.join(tree.itertext()) == 'A & 次元之门Dimension Gate与本小姐わたくし。'
 
 
-def test_missing_or_unequal_ruby_counts_keep_parentheses():
+def test_lines_without_source_ruby_keep_parentheses():
     tree = restore(
         '<p>普通の括弧。</p><p><ruby>魔神<rt>あやつ</rt></ruby>。</p>',
-        '<p>普通（插话）。</p><p>魔神（那家伙）（插话）。</p>',
+        '<p>普通（插话）。</p><p>魔神（那家伙）。</p>',
     )
-    assert annotations(tree) == []
-    assert ''.join(tree.itertext()) == '普通（插话）。魔神（那家伙）（插话）。'
+    assert annotations(tree) == [('魔神', '那家伙')]
+    assert ''.join(tree.itertext()) == '普通（插话）。魔神那家伙。'
+
+
+def test_omitted_pronunciation_ruby_does_not_block_other_annotations():
+    tree = restore(
+        '<p><ruby>式枠<rt>スロ</rt></ruby>に<ruby>嵌<rt>は</rt></ruby>めて'
+        '<ruby>連鎖<rt>コンボ</rt></ruby>。</p>',
+        '<p>嵌入式框（Slot），形成连锁（Combo）。</p>',
+        {'slot': {'zh_name': '式框（Slot）'}},
+    )
+    assert annotations(tree) == [('式框', 'Slot'), ('锁', 'Combo')]
+
+
+def test_aligned_ordinary_parenthetical_explanation_stays_in_body():
+    tree = restore(
+        '<p><ruby>龍人<rt>ドラゴニュート</rt></ruby>が来た（長い説明）。</p>',
+        '<p>龙人（Dragonewt）来了（这里是一整句解释）。</p>',
+    )
+    assert annotations(tree) == [('龙人', 'Dragonewt')]
+    assert '（这里是一整句解释）' in ''.join(tree.itertext())
+
+
+def test_mixed_comment_line_with_unaligned_counts_uses_glossary_matches():
+    tree = restore(
+        '<p><ruby>龍人<rt>ドラゴニュート</rt></ruby>が来た（説明）。</p>',
+        '<p>龙人（Dragonewt）来了（解释）（另一句）。</p>',
+        {'dragon': {'zh_name': '龙人（Dragonewt）'}},
+    )
+    assert annotations(tree) == [('龙人', 'Dragonewt')]
+    assert '（解释）（另一句）' in ''.join(tree.itertext())
+
+
+def test_extra_translation_annotations_reuse_last_source_base_length():
+    tree = restore('<p><ruby>私<rt>わたくし</rt></ruby>。</p>',
+                   '<p>我（吾）与他（彼）。</p>')
+    assert annotations(tree) == [('我', '吾'), ('他', '彼')]
 
 
 def test_duplicate_translation_lines_follow_source_occurrence_order():

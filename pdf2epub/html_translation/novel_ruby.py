@@ -28,8 +28,9 @@ class _TaggedExtractor(NovelExtractor):
 class NovelRubyRestorer:
     """Prefer glossary suffixes, accepting approximate base lengths otherwise.
 
-    Only lines with equal source-ruby and translated-parenthesis counts are
-    paired. This is a presentation heuristic, not a translation validator.
+    Translated parentheses anchor annotations even when counts differ. Original
+    ordinary parentheses retain their role where their sequence can be aligned.
+    This is a presentation heuristic, not a translation validator.
     """
 
     def __init__(self, glossary):
@@ -74,8 +75,18 @@ class NovelRubyRestorer:
             if not slots[target]:
                 continue
             element, attribute = slots[target].popleft()
-            if not bases or len(bases) != len(matches):
+            if not bases or not matches:
                 continue
+            equal_counts = len(bases) == len(matches)
+            source_parentheses = list(PARENTHESES.finditer(source))
+            ruby_starts = {
+                m.end() + len(extractor.bases[int(m[1])])
+                for m in _MARKER.finditer(source)
+            }
+            ordinary_count = max(
+                0, source.count("(") + source.count("（") - len(bases),
+            )
+            all_parentheses_align = len(source_parentheses) == len(matches)
             text = getattr(element, attribute)
             offset = text.index(target)
             wrapper = etree.Element("wrapper")
@@ -87,9 +98,16 @@ class NovelRubyRestorer:
                 else:
                     wrapper.text = (wrapper.text or "") + value
 
-            for source_base, match in zip(bases, matches):
+            for index, match in enumerate(matches):
+                if (not equal_counts and ordinary_count and all_parentheses_align
+                        and source_parentheses[index].start() not in ruby_starts):
+                    continue
+                source_base = bases[min(index, len(bases) - 1)]
                 prefix = target[:match.start()]
                 known = [base for base in self.bases[match[1]] if prefix.endswith(base)]
+                if (not equal_counts and ordinary_count
+                        and not all_parentheses_align and not known):
+                    continue
                 base = max(known, key=len) if known else None
                 if base is None:
                     run = re.search(r"[\w·・\-]+$", prefix)

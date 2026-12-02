@@ -693,9 +693,9 @@ def create_processing_pipeline_v2(
     batch_validators = []
     if use_batch_validation:
         if task_type == "translate":
-            batch_validators.append(TranslationBatchValidator())
+            batch_validators.append(TranslationBatchValidator(config=config))
         else:
-            batch_validators.append(PolishBatchValidator())
+            batch_validators.append(PolishBatchValidator(config=config))
 
     # Get executor config
     executor_cfg = get_executor_config(config)

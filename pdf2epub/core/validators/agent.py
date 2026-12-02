@@ -12,16 +12,13 @@ from pathlib import Path
 from typing import List, Dict, Optional
 from pydantic import BaseModel
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.openai import OpenAIProvider
 from loguru import logger
 import yaml
 
 from .verification_tools import VerificationTools, VerificationFile
 from .._protocol import ValidationResult as CoreValidationResult
 from ..types import ErrorType
+from ..whole.model_factory import create_configured_model
 
 
 def load_config() -> dict:
@@ -33,77 +30,24 @@ def load_config() -> dict:
     return {}
 
 
-# Default model names (used when not specified in config)
-DEFAULT_ANTHROPIC_MODEL = 'claude-haiku-4-5-20251001'
-DEFAULT_POE_MODEL = 'Gemini-2.5-Flash'
-
-
-def get_verification_model():
-    """
-    Get the model for agent-based verification.
-
-    Reads from config.yaml:
-    - batch.verification.provider and batch.verification.model (if specified)
-    - Falls back to anthropic > poe with default models
-
-    Returns:
-        Pydantic AI model
-    """
-    config = load_config()
-    providers = config.get('credentials', {}).get('providers', {})
-
-    # Check for explicit verification config
-    batch_config = config.get('batch', {})
-    verification_config = batch_config.get('verification', {})
-    configured_provider = verification_config.get('provider')
-    configured_model = verification_config.get('model')
-
-    # If explicit config exists, use it
-    if configured_provider and configured_model:
-        if configured_provider in providers:
-            p = providers[configured_provider]
-            # Determine provider type from config
-            provider_type = p.get('type', 'openai')
-            if provider_type == 'anthropic':
-                provider = AnthropicProvider(
-                    api_key=p.get('api_key'),
-                    base_url=p.get('base_url'),
-                )
-                model = AnthropicModel(configured_model, provider=provider)
-            else:
-                provider = OpenAIProvider(
-                    api_key=p.get('api_key'),
-                    base_url=p.get('base_url'),
-                )
-                model = OpenAIChatModel(configured_model, provider=provider)
-            logger.info(f"Using {configured_model} for verification (from config)")
-            return model
-
-    # Fallback: Try Anthropic first (Haiku for speed/cost)
-    if 'anthropic' in providers:
-        p = providers['anthropic']
-        provider = AnthropicProvider(
-            api_key=p.get('api_key'),
-            base_url=p.get('base_url'),
-        )
-        model_name = DEFAULT_ANTHROPIC_MODEL
-        model = AnthropicModel(model_name, provider=provider)
-        logger.info(f"Using {model_name} for verification (default)")
-        return model
-
-    # Fallback to POE (Gemini)
-    if 'poe' in providers:
-        p = providers['poe']
-        provider = OpenAIProvider(
-            api_key=p.get('api_key'),
-            base_url=p.get('base_url'),
-        )
-        model_name = DEFAULT_POE_MODEL
-        model = OpenAIChatModel(model_name, provider=provider)
-        logger.info(f"Using {model_name} for verification (default)")
-        return model
-
-    raise ValueError("No suitable provider found in config.yaml (need anthropic or poe)")
+def get_verification_model(config: Optional[dict] = None):
+    """Use the task configuration, or config.yaml for standalone callers."""
+    if config is None:
+        config = load_config()
+    selection = config.get("batch", {}).get("verification", {})
+    provider_name = selection.get("provider", "codex")
+    model_name = selection.get("model", "gpt-6-luna")
+    providers = config.get("credentials", {}).get("providers", {})
+    provider_config = providers.get(provider_name)
+    if provider_config is None:
+        if provider_name == "codex":
+            provider_config = {"type": "codex"}
+        else:
+            raise ValueError(f"Verification provider {provider_name!r} is not configured")
+    logger.info(f"Using {provider_name}/{model_name} for verification")
+    return create_configured_model(
+        model_name, provider_name=provider_name, provider_config=provider_config,
+    )
 
 
 class VerificationResult(BaseModel):
@@ -130,7 +74,8 @@ class AgentVerifier:
     def __init__(
         self,
         tools: VerificationTools,
-        task_type: str = "polish"
+        task_type: str = "polish",
+        config: Optional[dict] = None,
     ):
         """
         Initialize verifier.
@@ -141,11 +86,12 @@ class AgentVerifier:
         """
         self.tools = tools
         self.task_type = task_type
+        self.config = config
         self.agent = self._create_agent()
 
     def _create_agent(self) -> Agent:
         """Create the Pydantic AI agent with tools."""
-        model = get_verification_model()
+        model = get_verification_model(self.config)
 
         agent = Agent(
             model,
@@ -297,8 +243,8 @@ class AgentVerifier:
 class PolishVerificationAgent(AgentVerifier):
     """Agent for verifying polish results."""
 
-    def __init__(self, tools: VerificationTools):
-        super().__init__(tools, task_type="polish")
+    def __init__(self, tools: VerificationTools, config: Optional[dict] = None):
+        super().__init__(tools, task_type="polish", config=config)
 
     def _get_system_prompt(self) -> str:
         return """You are a content verification expert for polish (formatting/cleanup) operations.
@@ -371,8 +317,8 @@ Return a list of VerificationResult with:
 class TranslationVerificationAgent(AgentVerifier):
     """Agent for verifying translation results."""
 
-    def __init__(self, tools: VerificationTools):
-        super().__init__(tools, task_type="translate")
+    def __init__(self, tools: VerificationTools, config: Optional[dict] = None):
+        super().__init__(tools, task_type="translate", config=config)
 
     def _get_system_prompt(self) -> str:
         return """You are a translation completeness verification expert.
@@ -438,7 +384,8 @@ Return a list of VerificationResult with:
 
 def verify_batch(
     files: Dict[str, VerificationFile],
-    task_type: str = "polish"
+    task_type: str = "polish",
+    config: Optional[dict] = None,
 ) -> List[VerificationResult]:
     """
     Convenience function to verify a batch of files.
@@ -453,9 +400,9 @@ def verify_batch(
     tools = VerificationTools(files)
 
     if task_type == "polish":
-        verifier = PolishVerificationAgent(tools)
+        verifier = PolishVerificationAgent(tools, config=config)
     elif task_type == "translate":
-        verifier = TranslationVerificationAgent(tools)
+        verifier = TranslationVerificationAgent(tools, config=config)
     else:
         raise ValueError(f"Unknown task_type: {task_type}")
 
@@ -476,7 +423,7 @@ class PolishBatchValidator:
     Uses batched verification to avoid context overflow.
     """
 
-    def __init__(self, batch_size: int = 15):
+    def __init__(self, batch_size: int = 15, config: Optional[dict] = None):
         """
         Initialize validator.
 
@@ -484,6 +431,7 @@ class PolishBatchValidator:
             batch_size: Max files per agent call (default 15)
         """
         self._batch_size = batch_size
+        self.config = config
 
     @property
     def name(self) -> str:
@@ -506,7 +454,7 @@ class PolishBatchValidator:
             return {}
 
         tools = VerificationTools(files)
-        verifier = PolishVerificationAgent(tools)
+        verifier = PolishVerificationAgent(tools, config=self.config)
         file_keys = list(files.keys())
 
         logger.info(f"PolishBatchValidator: Verifying {len(file_keys)} files (batch_size={self._batch_size})")
@@ -534,7 +482,7 @@ class TranslationBatchValidator:
     Uses batched verification to avoid context overflow.
     """
 
-    def __init__(self, batch_size: int = 15):
+    def __init__(self, batch_size: int = 15, config: Optional[dict] = None):
         """
         Initialize validator.
 
@@ -542,6 +490,7 @@ class TranslationBatchValidator:
             batch_size: Max files per agent call (default 15)
         """
         self._batch_size = batch_size
+        self.config = config
 
     @property
     def name(self) -> str:
@@ -564,7 +513,7 @@ class TranslationBatchValidator:
             return {}
 
         tools = VerificationTools(files)
-        verifier = TranslationVerificationAgent(tools)
+        verifier = TranslationVerificationAgent(tools, config=self.config)
         file_keys = list(files.keys())
 
         logger.info(f"TranslationBatchValidator: Verifying {len(file_keys)} files (batch_size={self._batch_size})")

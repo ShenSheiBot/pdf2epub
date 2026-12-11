@@ -1,3 +1,9 @@
+> Historical design record. This document describes the original refinement
+> proposal; its implementation choices and token thresholds are historical.
+> For supported commands see [README](../README.md). The full-workspace agent
+> path is documented in [Workspace preparation](workspace-preparation.md).
+> Runtime behavior is defined by the CLI and its callers.
+
 # PDF2EPUB Structure Refinement Design
 
 ## 问题分析

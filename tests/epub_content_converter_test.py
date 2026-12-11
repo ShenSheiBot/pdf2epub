@@ -298,6 +298,29 @@ def test_latex_svg_renderer_gives_repeated_formulas_unique_ids(
     assert renderer.cache_hit_count == 1
 
 
+def test_latex_svg_renderer_expands_nested_glyph_references(tmp_path) -> None:
+    renderer = LatexSvgRenderer(tmp_path)
+    svg = """<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1pt" height="1pt" viewBox="0 0 1 1">
+  <defs>
+    <path id="glyph" d="M0 0" />
+    <use id="scaled-glyph" xlink:href="#glyph" transform="scale(1.428571)" />
+  </defs>
+  <g id="page"><use x="-71.003725" y="-66.520537" xlink:href="#scaled-glyph" /></g>
+</svg>"""
+
+    template = renderer._prepare_svg(svg, display=False)
+
+    assert "<use" not in template
+    assert "<defs" not in template
+    assert (
+        'transform="translate(-71.003725 -66.520537) scale(1.428571)"'
+        in template
+    )
+
+
 def test_latex_svg_renderer_reports_missing_native_tools(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("pdf2epub.epub.math_renderer.shutil.which", lambda name: None)
     renderer = LatexSvgRenderer(tmp_path)

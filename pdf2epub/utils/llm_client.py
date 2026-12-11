@@ -3,6 +3,7 @@ Unified LLM client interface for model-agnostic API calls.
 Handles provider-specific logic and retry strategies internally.
 """
 
+import os
 from typing import Union, List, Dict, Optional, Any, Callable, Tuple
 from loguru import logger
 from tenacity import stop_after_attempt, wait_random_exponential
@@ -32,6 +33,10 @@ class LLMGenerateConfig:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.response_mime_type: Optional[str] = None  # "application/json" for JSON mode
+        self.enable_cache = False
+        self.cache_last_assistant = False
+        self.soft_output_token_limit: Optional[int] = None
+        self.return_partial_on_hallucination = False
 
 
 class LLMClient:
@@ -145,6 +150,9 @@ class LLMClient:
         """
         provider_type = provider_config.get("type", self._infer_provider_type(provider_name))
         api_key = provider_config.get("api_key")
+        api_key_env = provider_config.get("api_key_env")
+        if not api_key and api_key_env:
+            api_key = os.environ.get(api_key_env)
         base_url = provider_config.get("base_url")
         vertexai = provider_config.get("vertexai", False)
         project = provider_config.get("project")
@@ -177,7 +185,11 @@ class LLMClient:
                 api_key=api_key,
                 base_url=base_url,
                 num_retries=self._num_retries,
-                max_backoff_seconds=self._max_backoff_seconds
+                max_backoff_seconds=self._max_backoff_seconds,
+                request_timeout_seconds=provider_config.get(
+                    "request_timeout_seconds",
+                    self.config.get("request_timeout_seconds", 300),
+                ),
             )
         elif provider_type == "openai":
             return OpenAIClient(
@@ -258,13 +270,60 @@ class LLMClient:
 
         if provider_type == "google":
             # Use Gemini's native config with full settings (thinking, safety, etc.)
-            gemini_config = client.get_default_config(temperature=config.temperature)
+            gemini_config = client.get_default_config(
+                temperature=config.temperature,
+                model=model,
+            )
             gemini_config.max_output_tokens = config.max_tokens
             if json_mode:
                 gemini_config.response_mime_type = "application/json"
+
+            # The unified interface accepts OpenAI/Anthropic-style chat
+            # messages, while google-genai requires Content objects and keeps
+            # the system prompt in GenerateContentConfig.
+            gemini_contents = contents
+            if (
+                isinstance(contents, list)
+                and contents
+                and all(
+                    isinstance(message, dict)
+                    and "role" in message
+                    and "content" in message
+                    for message in contents
+                )
+            ):
+                from google.genai.types import Content, Part
+
+                system_instructions = []
+                gemini_contents = []
+                for message in contents:
+                    message_content = message["content"]
+                    if isinstance(message_content, str):
+                        parts = [Part(text=message_content)]
+                    else:
+                        parts = [
+                            Part(text=part["text"])
+                            for part in message_content
+                            if isinstance(part, dict)
+                            and part.get("type") == "text"
+                        ]
+
+                    if message["role"] == "system":
+                        system_instructions.extend(
+                            part.text for part in parts if part.text
+                        )
+                        continue
+
+                    role = "user" if message["role"] == "user" else "model"
+                    gemini_contents.append(Content(role=role, parts=parts))
+
+                if system_instructions:
+                    gemini_config.system_instruction = "\n\n".join(
+                        system_instructions
+                    )
             return client.generate_content_stream(
                 model=model,
-                contents=contents,
+                contents=gemini_contents,
                 config=gemini_config,
                 operation_name=operation_name
             )
@@ -275,7 +334,13 @@ class LLMClient:
                 max_tokens=config.max_tokens,
                 temperature=config.temperature,
                 operation_name=operation_name,
-                json_mode=json_mode
+                json_mode=json_mode,
+                enable_cache=config.enable_cache,
+                cache_last_assistant=config.cache_last_assistant,
+                soft_output_token_limit=config.soft_output_token_limit,
+                return_partial_on_hallucination=(
+                    config.return_partial_on_hallucination
+                ),
             )
         else:
             # OpenAI-compatible
@@ -285,7 +350,11 @@ class LLMClient:
                 max_tokens=config.max_tokens,
                 temperature=config.temperature,
                 operation_name=operation_name,
-                json_mode=json_mode
+                json_mode=json_mode,
+                soft_output_token_limit=config.soft_output_token_limit,
+                return_partial_on_hallucination=(
+                    config.return_partial_on_hallucination
+                ),
             )
 
     def embed_texts(
@@ -307,7 +376,14 @@ class LLMClient:
         import time
         for attempt in range(2):
             try:
-                return client.embed_content(texts, model=model)
+                kwargs = {}
+                if isinstance(client, GeminiClient):
+                    task_type = self.config.get("credentials", {}).get(
+                        "providers", {}
+                    ).get(provider, {}).get("embedding_task_type")
+                    if task_type is not None:
+                        kwargs["task_type"] = task_type
+                return client.embed_content(texts, model=model, **kwargs)
             except Exception as e:
                 if attempt == 0:
                     logger.warning(f"Embedding failed (retrying in 5s): {e}")
@@ -742,7 +818,10 @@ class LLMClient:
 
         # Configure generation with defaults
         temperature = 0.1  # Low temperature for consistent results
-        config = gemini_client.get_default_config(temperature)
+        config = gemini_client.get_default_config(
+            temperature=temperature,
+            model=model,
+        )
         # Max output tokens is already set to 65536 in get_default_config
 
         max_wait_between = self.config.get('retry', {}).get('max_wait_seconds', 10)

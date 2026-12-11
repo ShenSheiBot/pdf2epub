@@ -1,13 +1,16 @@
 """Factories for pydantic-ai models used by whole-mode agents."""
 
 import tomllib
+import subprocess
 from pathlib import Path
 
 from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 
 
 def create_anthropic_model(
-    model_name: str, *, api_key: str, base_url: str | None = None
+    model_name: str, *, api_key: str, base_url: str | None = None,
+    settings: ModelSettings | None = None,
 ) -> Model:
     """Create an Anthropic model with prompt caching enabled."""
     from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -15,7 +18,7 @@ def create_anthropic_model(
     from .cached_anthropic_model import CachedAnthropicModel
 
     provider = AnthropicProvider(api_key=api_key, base_url=base_url)
-    return CachedAnthropicModel(model_name, provider=provider)
+    return CachedAnthropicModel(model_name, provider=provider, settings=settings)
 
 
 def create_configured_model(
@@ -96,10 +99,28 @@ def _load_codex_openai_provider(provider_config: dict) -> dict:
 
     api_key = resolved.get("experimental_bearer_token")
     base_url = resolved.get("base_url")
+    auth = resolved.get("auth") or {}
+    if not api_key and base_url and auth.get("command"):
+        try:
+            result = subprocess.run(
+                [auth["command"], *auth.get("args", [])],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=auth.get("timeout_ms", 5000) / 1000,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError("Codex credential helper could not complete") from None
+        if result.returncode:
+            raise ValueError("Codex credential helper failed")
+        api_key = result.stdout.strip()
+        if not api_key:
+            raise ValueError("Codex credential helper returned an empty token")
     if not api_key or not base_url:
         raise ValueError(
-            "The selected Codex model provider needs both "
-            "experimental_bearer_token and base_url"
+            "The selected Codex model provider needs a bearer token "
+            "or auth.command, and base_url"
         )
     return {
         "api_key": api_key,

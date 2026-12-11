@@ -304,9 +304,9 @@ class FootnoteManager:
         Remove references from raw first headings that build_epub will replace.
 
         build_epub replaces the first heading in the first part of each unit with
-        the TOC title before markdown conversion. A footnote marker present only
-        in that raw heading therefore never creates a fnref anchor in the final
-        HTML, and must not participate in occurrence mapping or backrefs.
+        the TOC title before markdown conversion, except when its text matches
+        after removing note markers. Only discarded markers must be excluded
+        from occurrence mapping and backrefs.
         """
         if not self.epub_structure:
             return False
@@ -328,8 +328,12 @@ class FootnoteManager:
 
                     for line_idx, line in enumerate(lines[:3], 1):
                         if line.strip().startswith('#'):
-                            raw_keys = set(re.findall(r'\[\^(\w+)\](?!:)', line))
-                            title_keys = set(re.findall(r'\[\^(\w+)\](?!:)', entry.get('title', '')))
+                            raw_title = re.sub(r'^#{1,6}\s*', '', line).strip()
+                            plain_title = re.sub(r'\[\^[^]\n]+\]', '', raw_title)
+                            if plain_title == entry.get('title', ''):
+                                break
+                            raw_keys = set(re.findall(r'\[\^([\w-]+)\]', line))
+                            title_keys = set(re.findall(r'\[\^([\w-]+)\]', entry.get('title', '')))
                             for key in raw_keys - title_keys:
                                 suppressed_positions.add((first_part.stem, line_idx, key))
                             break
@@ -660,7 +664,23 @@ class FootnoteManager:
             occurrence_num = 1
 
         fn_id = self._footnote_definition_id(key, occurrence_num)
-        return self._definition_html(fn_id, key, content, "")
+        backref_html = ""
+        refs = sorted(
+            self.scanner.references.get(key, []),
+            key=lambda ref: (self._chapter_sort_key(ref.chapter), ref.line_num),
+        )
+        if 1 <= occurrence_num <= len(refs):
+            ref = refs[occurrence_num - 1]
+            display_key = ref.original_key or ref.key
+            ref_in_file = sum(
+                candidate.chapter == ref.chapter
+                and (candidate.original_key or candidate.key) == display_key
+                for candidate in refs[:occurrence_num]
+            )
+            fnref_id = self._fnref_id(ref.chapter, display_key, ref_in_file)
+            backref_link = f"{self.get_html_filename(ref.chapter)}#{fnref_id}"
+            backref_html = self._backref_html(backref_link, key)
+        return self._definition_html(fn_id, key, content, backref_html)
 
     def _section_definition_id(self, scope_unit_id: str, key: str, occurrence_num: int) -> str:
         return self._footnote_definition_id(key, occurrence_num, scope_unit_id)
@@ -709,7 +729,7 @@ class FootnoteManager:
                 return token
             return html.escape(token, quote=False)
 
-        safe_content = re.sub(r"<[^<>]*>", escape_unknown_tag, content)
+        safe_content = re.sub(r"<[^<>]*>|<", escape_unknown_tag, content)
         return (
             f'<div class="footnote-def" id="{fn_id}">\n'
             f'<p><strong>[{key}]:</strong> {safe_content}{backref_html}</p>\n'

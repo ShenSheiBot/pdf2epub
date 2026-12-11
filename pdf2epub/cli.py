@@ -41,6 +41,26 @@ def refine_command(args):
     # Configure file logging
     configure_logging(book_title, "refine")
 
+    if getattr(args, "workspace_agent", False):
+        from pdf2epub.processors.workspace_preparer import run_workspace_prepare
+        settings = config.get("refine", {}).get("workspace_agent", {})
+        try:
+            result = run_workspace_prepare(
+                book_dir=Path("output") / book_title,
+                model=getattr(args, "workspace_agent_model", None)
+                      or settings.get("model", "gpt-6.1-sol"),
+                resume=args.resume,
+                codex_binary=settings.get("codex_binary", "codex"),
+                pdf_path=Path(args.input) if args.input else None,
+            )
+        except KeyboardInterrupt:
+            return 130
+        except Exception as exc:
+            logger.error(f"Workspace book preparation failed: {exc}")
+            return 1
+        logger.success(f"Workspace book prepared: {result['completed']} chapters")
+        return 0
+
     # Get refine config
     refine_config = config.get('refine', {})
     max_tokens = args.max_tokens or refine_config.get('max_tokens', 8000)
@@ -643,7 +663,6 @@ def translate_novel_command(args):
 
         # Handle --retranslate: single chapter retranslation
         if args.retranslate is not None:
-            from pdf2epub.html_translation.novel_translator import NOVEL_TRANSLATE_PROMPT
             spine_idx = args.retranslate
             target_unit = None
             for u in content_units:
@@ -658,10 +677,6 @@ def translate_novel_command(args):
             chapter_id = f"{target_unit.spine_index:03d}_{target_unit.file_name}"
             logger.info(f"Retranslating chapter {chapter_id} ({len(source_text_raw.splitlines())} lines)")
 
-            # Degeneration guard: truncate repetitive kana sequences
-            from pdf2epub.html_translation.chunked_translator import compress_repetitive_source
-            source_text = compress_repetitive_source(source_text_raw)
-
             # Backup current translation
             existing = output_dir / "translated_novel" / f"{chapter_id}.txt"
             if existing.exists():
@@ -670,40 +685,29 @@ def translate_novel_command(args):
                 shutil.copy2(existing, backup)
                 logger.info(f"Backed up existing translation to {backup.name}")
 
-            # Recall glossary (current state — before rollback, in case translation fails)
-            glossary_prompt = glossary_manager.recall(source_text)
+            outcome = translator.retranslate_unit(target_unit)
+            if outcome.failed:
+                logger.error(
+                    f"Retranslation failed for {chapter_id}; existing output preserved"
+                )
+                return 1
 
-            # Translate first (if this fails, glossary is untouched)
-            translated, exhausted = translator._run_translation(target_unit, source_text, glossary_prompt)
-            if exhausted:
-                logger.warning(f"  Chapter {chapter_id} exhausted retries (hallucinated)")
-
-            # Image repair
-            from pdf2epub.html_translation.novel_translator import repair_images
-            translated = repair_images(source_text_raw, translated)
-
-            # Translation succeeded — now rollback + re-extract glossary (atomic)
-            glossary_manager.rollback_chapter(chapter_id)
-            system_prompt = NOVEL_TRANSLATE_PROMPT
-            if glossary_prompt:
-                system_prompt = f"{NOVEL_TRANSLATE_PROMPT}\n\n{glossary_prompt}"
-            glossary_manager.extract_and_update(
-                source_text, translated, chapter_id,
-                translation_system_prompt=system_prompt,
-            )
-
-            # Write output
-            existing.parent.mkdir(parents=True, exist_ok=True)
-            existing.write_text(translated, encoding="utf-8")
+            translated = outcome.text
             logger.info(f"Wrote retranslated chapter to {existing.name}")
 
             tl_lines = len([l for l in translated.splitlines() if l.strip()])
-            src_lines = len([l for l in source_text.splitlines() if l.strip()])
+            src_lines = len([l for l in source_text_raw.splitlines() if l.strip()])
             logger.info(f"Retranslation complete: {src_lines} source → {tl_lines} translated")
             return 0
 
         summary = translator.translate_all(content_units)
         logger.info(f"Translation summary: {summary}")
+        if summary.get("unresolved", 0):
+            logger.error(
+                "Novel translation has unresolved chapters; no success EPUB was built. "
+                "Resume the same CLI, or use build-novel-epub explicitly for a partial artifact."
+            )
+            return 1
 
         # Step 5: Build EPUB
         if not args.skip_build:
@@ -839,6 +843,7 @@ def _convert_txt_to_xhtml(units, translated_dir, xhtml_dir, parser):
 
     from pdf2epub.html_translation.compressor import HTMLCompressor
     from pdf2epub.html_translation.novel_extractor import NovelExtractor
+    from pdf2epub.html_translation.novel_ruby import NovelRubyRestorer
 
     IMAGE_PATTERN = r'\[Image:\s*([^\]]+)\]'
 
@@ -937,6 +942,11 @@ def _convert_txt_to_xhtml(units, translated_dir, xhtml_dir, parser):
             content = content.decode('utf-8')
         css_content += content + "\n"
 
+    import json
+
+    glossary_path = translated_dir.parent / "glossary_store.json"
+    glossary = json.loads(glossary_path.read_text(encoding="utf-8")) if glossary_path.exists() else {}
+    ruby_restorer = NovelRubyRestorer(glossary)
     compressor = HTMLCompressor()
     extractor = NovelExtractor(parser)
     xhtml_dir.mkdir(parents=True, exist_ok=True)
@@ -1010,6 +1020,7 @@ def _convert_txt_to_xhtml(units, translated_dir, xhtml_dir, parser):
             )
 
         xhtml = compressor.decompress('\n'.join(prepared_lines), mapping)
+        xhtml = ruby_restorer.restore(raw_xhtml, xhtml, source_lines, translated_lines)
 
         # Use the original XHTML filename
         if unit.source_href:
@@ -1299,6 +1310,14 @@ RECOMMENDED WORKFLOW / 推荐工作流 (uses toc_tree.json):
         type=int,
         default=None,
         help="Maximum tokens per unit (default: from config or 8000)"
+    )
+    refine_parser.add_argument(
+        "--workspace-agent", action="store_true",
+        help="Prepare structure and polished chapters together in one resumable Codex workspace"
+    )
+    refine_parser.add_argument(
+        "--workspace-agent-model",
+        help="Workspace preparation model (default: gpt-6.1-sol)"
     )
     refine_parser.set_defaults(func=refine_command)
     

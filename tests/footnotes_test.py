@@ -180,7 +180,10 @@ def test_global_occurrence_mapping_without_semantic_sections_is_valid(
 
     assert manager.notes_sections == []
     assert report["forward_hrefs"] == 2
-    assert report["backref_hrefs"] == 0
+    assert report["backref_hrefs"] == 2
+    html = _render(structure, manager)["chapter_2.html"]
+    assert 'href="chapter_1.html#fnref-chapter_1-1"' in html
+    assert 'href="chapter_1.html#fnref-chapter_1-1-2"' in html
 
 
 def test_repeated_notes_fragments_merge_into_hierarchical_semantic_scope(
@@ -347,6 +350,8 @@ def test_page_note_keys_preserve_display_while_using_normalized_definition(
 
     assert "[197n67]" in html_files["chapter_1.html"]
     assert report["forward_hrefs"] == 1
+    assert report["backref_hrefs"] == 1
+    assert 'href="chapter_1.html#fnref-chapter_1-197n67"' in html_files["chapter_2.html"]
 
 
 def test_replaced_source_heading_markers_do_not_create_phantom_backlinks(
@@ -450,3 +455,41 @@ def test_graph_inspection_allows_explicit_unlinked_reference() -> None:
     assert report["unlinked_sup_count"] == 1
     assert report["forward_broken_count"] == 0
     assert report["backref_broken_count"] == 0
+
+
+def test_definition_escapes_bare_etymological_less_than():
+    from xml.etree import ElementTree
+    from pdf2epub.epub.footnotes.manager import FootnoteManager
+
+    manager = FootnoteManager.__new__(FootnoteManager)
+    result = manager._definition_html(
+        "fn-n1", "n1", "origen < <em>fulgor</em>; cabo < lat. caput", ""
+    )
+    root = ElementTree.fromstring(result)
+    assert "origen < fulgor; cabo < lat. caput" in "".join(root.itertext())
+    assert root.find("p/em") is not None
+
+
+@pytest.mark.parametrize("key", ["n37", "indice-6-2"])
+def test_reference_before_colon_and_hyphenated_key(tmp_path, key):
+    chapter = tmp_path / "chapter_1.md"
+    chapter.write_text(f"# Chapter\n\nprose[^{key}]: explanation\n\n[^{key}]: Note.\n")
+    structure = [_entry("chapter_1", chapter)]
+    manager = FootnoteManager(tmp_path, epub_structure=structure)
+    rendered = _render(structure, manager)
+    assert f"[^{key}]" not in rendered["chapter_1.html"]
+    report = inspect_footnote_graph(rendered)
+    assert report["forward_hrefs"] == 1
+    assert report["backref_hrefs"] == 1
+
+@pytest.mark.parametrize("global_mode", [False, True])
+def test_preserved_first_heading_notes_keep_backlinks(tmp_path: Path, global_mode):
+    body = tmp_path / "chapter_1.md"
+    body.write_text("# Before[^title-note] and after\n\nBody.\n\n[^title-note]: Definition.\n", encoding="utf-8")
+    entry = _entry("chapter_1", body)
+    entry["title"] = "Before and after"
+    manager = FootnoteManager(tmp_path, auto_global=global_mode, epub_structure=[entry])
+    html = _render([entry], manager)
+    report = validate_footnote_graph(html)
+    assert report["forward_hrefs"] == 1
+    assert report["backref_hrefs"] == 1

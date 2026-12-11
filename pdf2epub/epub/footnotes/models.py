@@ -28,6 +28,7 @@ class FootnoteReference:
     key: str           # The footnote key
     chapter: str       # The chapter file where referenced
     line_num: int      # Line number in the file
+    original_key: Optional[str] = None  # Display key before page-note normalization
 
 
 @dataclass

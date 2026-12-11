@@ -202,6 +202,12 @@ def process_chapter_content(
 
     if title_line_idx is not None:
         # Replace existing heading
+        existing_title = re.sub(r'^#{1,6}\s*', '', lines[title_line_idx]).strip()
+        title_without_notes = re.sub(r'\[\^[^]\n]+\]', '', existing_title)
+        # The TOC contains the display title; its Markdown heading may also
+        # carry note references. Keep their exact positions when text agrees.
+        if title_without_notes == toc_title:
+            chapter_heading = f"{heading_prefix} {existing_title}"
         lines[title_line_idx] = chapter_heading
     else:
         # Add heading at start

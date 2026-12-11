@@ -352,14 +352,30 @@ class HTMLTranslateProcessor:
         providers = self.config.get('credentials', {}).get('providers', {})
 
         model_name = self._agent_model_name
+        configured_agent_provider = next(
+            (
+                model_config.get('provider')
+                for model_config in self.translation_models
+                if model_config.get('model') == model_name
+            ),
+            None,
+        )
 
         # Priority 1: Anthropic (default model is Haiku — different provider from translation)
-        if 'anthropic' in providers and model_name.startswith('claude'):
+        if 'anthropic' in providers and (
+            model_name.startswith('claude')
+            or configured_agent_provider == 'anthropic'
+        ):
             from pdf2epub.core.whole.model_factory import create_anthropic_model
             p = providers['anthropic']
             logger.info(f"[html-translate] Agent model: {model_name} via anthropic (cached)")
+            # Match the Anthropic generation path's output allowance. The SDK's
+            # 4096-token default can exhaust repair reasoning before any tool call.
+            output_limits = self.config.get('model_output_limits') or {}
+            max_tokens = output_limits.get(model_name, output_limits.get('_default', 64000))
             self._agent_model = create_anthropic_model(
                 model_name, api_key=p['api_key'], base_url=p.get('base_url'),
+                settings={'max_tokens': max_tokens},
             )
             return self._agent_model
 
@@ -462,7 +478,28 @@ class HTMLTranslateProcessor:
             entities=self.entities,
         )
 
+        # If body generation succeeded but the repair/verification agent
+        # failed, resume from that durable raw candidate instead of paying for
+        # the same body translation again.
+        artifacts_dir = self.output_dir.parent / "logs" / "agent_artifacts" / file_name
+        recovery_raw = artifacts_dir / "originals" / "raw_output.txt"
+        recovery_used = False
+
         def generate_fn(prefix=None):
+            nonlocal recovery_used
+            if (
+                prefix is None
+                and self.resume
+                and not recovery_used
+                and recovery_raw.is_file()
+            ):
+                candidate = recovery_raw.read_text(encoding="utf-8")
+                if candidate.strip():
+                    recovery_used = True
+                    logger.info(
+                        f"[html-translate] Reusing generated candidate for {file_name}"
+                    )
+                    return candidate
             if prefix is None:
                 # Initial translation
                 marked = self._wrap_lines_with_div(content)
@@ -481,6 +518,13 @@ class HTMLTranslateProcessor:
                 prompt=full_prompt,
                 model_configs=model_configs,
                 operation_name=f"Translate {file_name}",
+                # Numeric tables legitimately end in long runs of repeated
+                # digits/cells. The structural validator below still enforces
+                # every line and tag, so the character-tail guard would only
+                # create false retries for this input class.
+                streaming_repetition_max_period=(
+                    0 if self._is_numeric_table_content(content) else 100
+                ),
             )
 
         # Prepare extra originals for agent reference
@@ -493,9 +537,6 @@ class HTMLTranslateProcessor:
             valid, reason = self.validate_output(content, result_text, file_name)
             return None if valid else reason
 
-        # Artifacts for debugging
-        artifacts_dir = self.output_dir.parent / "logs" / "agent_artifacts" / file_name
-
         return run_agent_loop_sync(
             generate_fn=generate_fn,
             system_prompt=HTML_TRANSLATE_SYSTEM,
@@ -507,6 +548,21 @@ class HTMLTranslateProcessor:
             extra_originals=extra_originals,
             user_instructions=HTML_TRANSLATE_INSTRUCTIONS,
         )
+
+    @classmethod
+    def _is_numeric_table_content(cls, content: str) -> bool:
+        """Detect line-oriented tables dominated by immutable numeric cells."""
+        lines = nonempty_lines(content)
+        if len(lines) < 40:
+            return False
+        numeric_lines = 0
+        for line in lines:
+            visible = cls._visible_text(line)
+            if re.search(r'\d', visible) and not re.search(
+                r'[^\W\d_]', visible, flags=re.UNICODE
+            ):
+                numeric_lines += 1
+        return numeric_lines / len(lines) >= 0.6
 
     def process_all_files(self) -> Dict:
         """
@@ -556,13 +612,16 @@ class HTMLTranslateProcessor:
         skipped = sum(1 for r in results if r.get('status') == 'skipped')
         fallback = sum(1 for r in results if r.get('status') == 'fallback')
 
-        return {
+        summary = {
             "total": len(file_names),
             "successful": successful + fallback,
             "failed": failed,
             "skipped": skipped,
             "fallback": fallback
         }
+        if failed:
+            summary["error"] = f"{failed} of {len(file_names)} HTML files failed"
+        return summary
 
     def process_specific_files(self, file_names: List[str]) -> Dict:
         """

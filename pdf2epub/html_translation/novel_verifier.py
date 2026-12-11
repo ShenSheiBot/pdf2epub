@@ -5,8 +5,9 @@ Replaces the agent-based verification with:
 1. Preamble detection via LLM classification (translation/meta-comment)
 2. Hallucination detection via embedding similarity (primary) or A/B/C/D alignment check (fallback)
 
-Embedding uses gemini-embedding-001 cross-lingual cosine similarity.
-Falls back to haiku LLM classification if embedding API is unavailable.
+Embedding uses the configured cross-lingual model. An unavailable embedding
+backend falls back to the selected translation model; if neither verifier can
+answer, verification raises instead of fabricating success.
 """
 
 import logging
@@ -47,6 +48,13 @@ D: 译文和原文完全无关
 # a one-line shortfall here creates a state that deterministically fails later.
 LINE_COUNT_TOLERANCE = 0
 
+# Candidate context tolerates a local line offset without reusing source rows.
+ALIGNMENT_SOURCE_MARGIN = 4
+
+
+class VerificationUnavailableError(RuntimeError):
+    """No verifier backend could determine whether the output is aligned."""
+
 
 def _check_preamble(source_line: str, translated_line: str, llm_client, model_configs) -> str:
     """Check if translated_line is a translation or meta-comment.
@@ -64,18 +72,27 @@ def _check_preamble(source_line: str, translated_line: str, llm_client, model_co
             operation_name="Verifier preamble check",
         )
         answer = result.strip().lower()
-        verdict = "meta-comment" if "meta" in answer else "translation"
-        return verdict
-    except Exception as e:
-        logger.warning(f"Preamble check failed: {e}")
-        return "translation"  # Fail-open: don't delete lines on error
+        if answer.startswith("translation"):
+            return "translation"
+        if answer.startswith("meta-comment"):
+            return "meta-comment"
+        raise VerificationUnavailableError(
+            f"preamble verifier returned an invalid verdict: {answer!r}"
+        )
+    except VerificationUnavailableError:
+        raise
+    except Exception as exc:
+        raise VerificationUnavailableError(
+            "preamble verifier unavailable"
+        ) from exc
 
 
 def _check_alignment(source_window: List[str], translated_window: List[str],
                      llm_client, model_configs,
                      embedding_provider: Optional[str] = None,
                      embedding_model: str = "gemini-embedding-001",
-                     hallucination_threshold: float = 0.75) -> str:
+                     hallucination_threshold: float = 0.75,
+                     source_candidates: Optional[List[str]] = None) -> str:
     """Check alignment between source and translated windows.
 
     Tries embedding-based check first (if embedding_provider configured),
@@ -86,7 +103,8 @@ def _check_alignment(source_window: List[str], translated_window: List[str],
     # Primary: embedding-based check
     if embedding_provider:
         result = check_alignment_embedding(
-            source_window, translated_window, llm_client,
+            source_candidates if source_candidates is not None else source_window,
+            translated_window, llm_client,
             embedding_provider=embedding_provider,
             embedding_model=embedding_model,
             hallucination_threshold=hallucination_threshold,
@@ -110,12 +128,16 @@ def _check_alignment(source_window: List[str], translated_window: List[str],
         if answer and answer[0] in "ABCD":
             verdict = answer[0]
         else:
-            logger.warning(f"Unexpected alignment result: {answer!r}, defaulting to A")
-            verdict = "A"
+            raise VerificationUnavailableError(
+                f"alignment verifier returned an invalid verdict: {answer!r}"
+            )
         return verdict
-    except Exception as e:
-        logger.warning(f"Alignment check failed: {e}")
-        return "A"  # Fail-open
+    except VerificationUnavailableError:
+        raise
+    except Exception as exc:
+        raise VerificationUnavailableError(
+            "alignment verifier unavailable"
+        ) from exc
 
 
 def remove_preamble(
@@ -184,6 +206,11 @@ def strip_bilingual(
         return tl_lines
 
 
+def _source_candidates(lines: List[str], start: int, end: int) -> List[str]:
+    return lines[max(0, start - ALIGNMENT_SOURCE_MARGIN):
+                 min(len(lines), end + ALIGNMENT_SOURCE_MARGIN)]
+
+
 def find_hallucination_boundary(
     source_lines: List[str],
     translated_lines: List[str],
@@ -199,11 +226,11 @@ def find_hallucination_boundary(
     Returns the last good line index (conservative: first line of last good window).
     """
     if len(translated_lines) < window_size:
-        return 0
+        return -1
 
     lo = 0
     hi = len(translated_lines) - window_size
-    last_good = 0
+    last_good = -1
 
     while lo <= hi:
         mid = (lo + hi) // 2
@@ -219,13 +246,14 @@ def find_hallucination_boundary(
 
         result = _check_alignment(
             src_window, tl_window, llm_client, model_configs,
+            source_candidates=_source_candidates(source_lines, mid, src_end),
             embedding_provider=embedding_provider,
             embedding_model=embedding_model,
             hallucination_threshold=hallucination_threshold,
         )
         logger.debug(f"  Verifier: binary search pos={mid}, result={result}")
 
-        if result != "D":
+        if result in {"A", "B"}:
             last_good = mid
             lo = mid + 1
         else:
@@ -285,7 +313,21 @@ def verify_translation(
     window = min(5, n, len(src_lines))
 
     if window < 2:
-        # Too short to check meaningfully
+        # A one-line refusal is still semantically checkable. Treating every
+        # non-empty line as a valid prefix poisons the continuation history.
+        short_result = _check_alignment(
+            src_lines[:window],
+            tl_lines[:window],
+            llm_client,
+            model_configs,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+            hallucination_threshold=hallucination_threshold,
+        )
+        if short_result not in {"A", "B"}:
+            return None, "retry"
+        if n > len(src_lines) + LINE_COUNT_TOLERANCE:
+            return "\n".join(tl_lines), "retry"
         if n < len(src_lines) - LINE_COUNT_TOLERANCE:
             return "\n".join(tl_lines), "continue"
         return "\n".join(tl_lines), "complete"
@@ -298,9 +340,10 @@ def verify_translation(
         embedding_provider=embedding_provider,
         embedding_model=embedding_model,
         hallucination_threshold=hallucination_threshold,
+        source_candidates=_source_candidates(src_lines, n - window, n),
     )
 
-    if tail_result != "D":
+    if tail_result in {"A", "B"}:
         # Tail is valid translation
         if abs(n - len(src_lines)) <= LINE_COUNT_TOLERANCE:
             logger.info(f"  Verifier: complete ({n} vs {len(src_lines)} source lines, tail={tail_result})")
@@ -328,8 +371,11 @@ def verify_translation(
                             embedding_provider=embedding_provider,
                             embedding_model=embedding_model,
                             hallucination_threshold=hallucination_threshold,
+                            source_candidates=_source_candidates(
+                                src_lines, n_stripped - sw, n_stripped,
+                            ),
                         )
-                        if tail2 != "D":
+                        if tail2 in {"A", "B"}:
                             logger.info(f"  Verifier: complete after strip ({n_stripped} vs {len(src_lines)}, tail={tail2})")
                             return "\n".join(stripped), "complete"
                         logger.warning(f"  Verifier: tail hallucination after strip (tail={tail2}), retry")
@@ -355,6 +401,8 @@ def verify_translation(
         )
         truncated = tl_lines[:boundary + 1]
         logger.info(f"  Verifier: truncated to {len(truncated)} lines")
+        if not truncated:
+            return None, "retry"
         if len(truncated) < len(src_lines) - LINE_COUNT_TOLERANCE:
             return "\n".join(truncated), "continue"
         else:

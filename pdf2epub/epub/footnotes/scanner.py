@@ -57,10 +57,10 @@ class FootnoteScanner:
 
             for line_num, line in enumerate(lines, 1):
                 # Check for footnote definitions [^key]:
-                def_matches = re.findall(r'^\[\^(\w+)\]:', line)
+                def_matches = re.findall(r'^\[\^([\w-]+)\]:', line)
                 no_colon_def_match = None
                 if not def_matches and chapter_name in no_colon_definition_chapters:
-                    no_colon_def_match = re.match(r'^\[\^(\w+)\]\s+(.+)', line)
+                    no_colon_def_match = re.match(r'^\[\^([\w-]+)\]\s+(.+)', line)
                     if no_colon_def_match:
                         def_matches = [no_colon_def_match.group(1)]
                 for key in def_matches:
@@ -68,7 +68,7 @@ class FootnoteScanner:
                     if key not in self.definitions:
                         self.definitions[key] = []
                     # Extract the content after the definition marker
-                    content_match = re.match(r'^\[\^(\w+)\]:\s*(.*)', line)
+                    content_match = re.match(r'^\[\^([\w-]+)\]:\s*(.*)', line)
                     if content_match:
                         content = content_match.group(2)
                     elif no_colon_def_match:
@@ -82,9 +82,10 @@ class FootnoteScanner:
                 if def_matches:
                     continue
 
-                # Check for footnote references [^key] (not followed by colon)
-                ref_matches = re.findall(r'\[\^(\w+)\](?!:)', line)
+                # Definitions were handled above; a prose reference may precede a colon.
+                ref_matches = re.findall(r'\[\^([\w-]+)\]', line)
                 for key in ref_matches:
+                    original_key = key
                     # Handle special page-note format like [^197n67]
                     # Convert to just the note number (67) for matching with definitions
                     page_note_match = re.match(r'^(\d+)n(\d+)$', key)
@@ -95,7 +96,7 @@ class FootnoteScanner:
                     if key not in self.references:
                         self.references[key] = []
                     self.references[key].append(
-                        FootnoteReference(key, chapter_name, line_num)
+                        FootnoteReference(key, chapter_name, line_num, original_key)
                     )
 
         except Exception as e:

@@ -73,6 +73,7 @@ class OCRClient:
 
             # Store model name from config for later use
             self.anthropic_model = config.get('anthropic_model', 'claude-sonnet-4-5-20250929')
+            self.anthropic_max_tokens = config.get('anthropic_max_tokens', 4096)
 
         elif self.model_type == "deepseek":
             # Try: provided key -> config.yaml -> env var
@@ -117,9 +118,9 @@ class OCRClient:
         """Perform OCR using Anthropic Claude model."""
         base64_image = self.image_to_base64(image)
 
-        message = self.client.messages.create(
+        with self.client.messages.stream(
             model=self.anthropic_model,
-            max_tokens=4096,
+            max_tokens=self.anthropic_max_tokens,
             messages=[
                 {
                     "role": "user",
@@ -139,8 +140,14 @@ class OCRClient:
                     ]
                 }
             ]
-        )
-        return message.content[0].text
+        ) as stream:
+            message = stream.get_final_message()
+        if message.stop_reason == 'max_tokens':
+            raise RuntimeError("OCR response reached its output token limit")
+        text = ''.join(block.text for block in message.content if block.type == 'text')
+        if not text.strip():
+            raise RuntimeError("OCR response contained no text")
+        return text
 
     def ocr_deepseek(self, image: Image.Image, prompt: str) -> str:
         """Perform OCR using DeepSeek model via OpenAI-compatible API."""
@@ -227,6 +234,7 @@ def init_client(config: Dict) -> OCRClient:
         model_type = 'anthropic'
         # Use top-level credentials, override model name from ocr_vllm_models
         client_config['anthropic_model'] = model_config.get('model', 'claude-sonnet-4-5-20250929')
+        client_config['anthropic_max_tokens'] = model_config.get('max_tokens', 4096)
     elif provider == 'google' or provider == 'gemini':
         model_type = 'gemini'
         # Use top-level credentials, will set model name after client creation

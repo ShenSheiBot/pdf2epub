@@ -10,7 +10,6 @@ from pdf2epub.html_translation.novel_translator import (
     NovelTranslator,
     NovelState,
     repair_images,
-    make_novel_content_validator,
     strip_spurious_headings,
 )
 from pdf2epub.html_translation.glossary_manager import GlossaryManager, _alias_ja_keys
@@ -32,51 +31,21 @@ from pdf2epub.html_translation.novel_verifier import (
 
 class TestNovelState:
     def test_save_and_load(self, tmp_path):
-        state = NovelState(current_unit_index=3, completed_units=[0, 1, 2])
+        state = NovelState(
+            current_unit_index=3,
+            validated_spine_indices=[0, 1, 2],
+        )
         path = tmp_path / "state.json"
         state.save(path)
 
         loaded = NovelState.load(path)
         assert loaded.current_unit_index == 3
-        assert loaded.completed_units == [0, 1, 2]
+        assert loaded.validated_spine_indices == [0, 1, 2]
 
     def test_default_state(self):
         state = NovelState()
         assert state.current_unit_index == 0
-        assert state.completed_units == []
-
-
-# ─── Content Validator ───
-
-class TestContentValidator:
-    def test_valid_output(self):
-        source = "行1\n行2\n行3"
-        validator = make_novel_content_validator(source)
-        assert validator("Line1\nLine2\nLine3") is None
-
-    def test_within_tolerance(self):
-        source = "行1\n行2\n行3\n行4\n行5"
-        validator = make_novel_content_validator(source)
-        # 5 source, 7 translated — diff=2, within tolerance of 3
-        assert validator("L1\nL2\nL3\nL4\nL5\nL6\nL7") is None
-
-    def test_truncation_detected(self):
-        source = "\n".join(f"行{i}" for i in range(20))
-        validator = make_novel_content_validator(source)
-        result = validator("L1\nL2\nL3")
-        assert result is not None
-        assert "Truncated" in result
-
-    def test_excess_detected(self):
-        source = "行1\n行2\n行3"
-        validator = make_novel_content_validator(source)
-        result = validator("\n".join(f"L{i}" for i in range(20)))
-        assert result is not None
-        assert "mismatch" in result.lower()
-
-    def test_empty_output(self):
-        validator = make_novel_content_validator("行1\n行2")
-        assert "Empty" in validator("")
+        assert state.validated_spine_indices == []
 
 
 # ─── Image Repair ───
@@ -170,7 +139,7 @@ class TestGlossaryManager:
         entries = [{"key": "宮崎薰", "zh_name": "宫崎薰", "aliases": ["スミレ"], "description": "女主角"}]
         mock_client.generate.return_value = json.dumps(entries)
         # Patch _dedup_entries to pass through (tested separately)
-        mgr._dedup_entries = lambda entries, *args: entries
+        mgr._dedup_entries = lambda entries, *args, **kwargs: entries
         mgr.extract_and_update("source", "translated", "ch01")
         assert "宮崎薰" in mgr.store
         assert mgr.store["宮崎薰"]["zh_name"] == "宫崎薰"
@@ -192,7 +161,7 @@ class TestGlossaryManager:
             {"key": "宮崎薰", "zh_name": "宫崎薰", "aliases": ["スミレ", "すみれ"],
              "description": "女主角，与主角交往中"}
         ])
-        mgr._dedup_entries = lambda entries, *args: entries
+        mgr._dedup_entries = lambda entries, *args, **kwargs: entries
         mgr.extract_and_update("source", "translated", "ch10")
 
         entry = mgr.store["宮崎薰"]
@@ -227,7 +196,7 @@ class TestGlossaryManager:
 # ─── Glossary Dedup ───
 
 class TestGlossaryDedup:
-    """Test LLM-based glossary dedup (shared-alias merge only; pronoun cleaning disabled)."""
+    """Test LLM-based glossary deduplication for shared aliases."""
 
     def _make_manager(self, tmp_path):
         mock_client = MagicMock()
@@ -285,10 +254,10 @@ class TestGlossaryDedup:
         },
     ]
 
-    # Mock Call 2 response: dedup result (only modified entries)
-    # With Call 1 disabled, the only shared alias is 班主任 (河見 + 青田).
+    # Mock dedup response (only modified entries). The only shared alias is
+    # 班主任 (河見 + 青田).
     # 俺 is only used by 島崎蒼 (one key), so not shared. あの子 only by 宮崎薰.
-    # Call 2 asks LLM about the 班主任 group — LLM determines they're different people,
+    # Dedup asks the LLM about the 班主任 group — it determines they're different people,
     # keeps 班主任 with 河見 (the actual homeroom teacher) and removes from 青田.
     DEDUP_RESPONSE = json.dumps([
         {
@@ -300,11 +269,11 @@ class TestGlossaryDedup:
     ])
 
     def test_shared_alias_triggers_dedup(self, tmp_path):
-        """Shared alias (班主任) triggers Call 2; non-shared aliases (俺, あの子) are untouched."""
+        """Shared alias triggers dedup; non-shared aliases are untouched."""
         mgr, mock_client = self._make_manager(tmp_path)
         mgr.store = json.loads(json.dumps(self.EXISTING_STORE))
 
-        # Only Call 2 (no Call 1): 班主任 is shared between 河見 and 青田
+        # 班主任 is shared between 河見 and 青田.
         mock_client.generate.return_value = self.DEDUP_RESPONSE
 
         result = mgr._dedup_entries(
@@ -312,7 +281,7 @@ class TestGlossaryDedup:
             "fake extraction prompt", "fake extraction response",
         )
 
-        # Only 1 LLM call (Call 2 for shared alias group)
+        # Only one LLM call for the shared alias group.
         assert mock_client.generate.call_count == 1
 
         # 班主任 kept with 河見 (not in dedup result = unchanged), removed from 青田
@@ -332,7 +301,7 @@ class TestGlossaryDedup:
         mgr, mock_client = self._make_manager(tmp_path)
         mgr.store = json.loads(json.dumps(self.EXISTING_STORE))
 
-        # Only Call 2 (shared alias group for 班主任)
+        # Dedup the shared alias group for 班主任.
         mock_client.generate.return_value = self.DEDUP_RESPONSE
 
         result = mgr._dedup_entries(
@@ -358,7 +327,7 @@ class TestGlossaryDedup:
         # Store entry 河見 has "班主任"
         assert _has_alias(mgr.store["河見誠一郎"], "班主任")
 
-        # Only Call 2 (班主任 shared alias group)
+        # Dedup the 班主任 shared alias group.
         # DEDUP_RESPONSE only modifies 青田 (removes 班主任), 河見 unchanged (keeps 班主任)
         mock_client.generate.return_value = self.DEDUP_RESPONSE
         mgr._dedup_entries(
@@ -392,16 +361,15 @@ class TestGlossaryDedup:
 
         result = mgr._dedup_entries(entries, "ch01", "prompt", "response")
 
-        # No shared aliases → no LLM calls at all (Call 1 disabled)
+        # No shared aliases means no LLM calls.
         mock_client.generate.assert_not_called()
         assert result == entries
 
-    def test_call2_uses_messages_format(self, tmp_path):
-        """Call 2 sends messages with extraction prompt as first user message for cache hit."""
+    def test_dedup_uses_messages_format(self, tmp_path):
+        """Dedup keeps the extraction prompt first for a cache hit."""
         mgr, mock_client = self._make_manager(tmp_path)
         mgr.store = json.loads(json.dumps(self.EXISTING_STORE))
 
-        # Only Call 2 (no Call 1)
         mock_client.generate.return_value = self.DEDUP_RESPONSE
 
         extraction_prompt = "fake extraction prompt with source_text"
@@ -412,7 +380,7 @@ class TestGlossaryDedup:
             extraction_prompt, extraction_response,
         )
 
-        # Only 1 call (Call 2 only, no Call 1)
+        # Only one dedup call.
         assert mock_client.generate.call_count == 1
         call2_kwargs = mock_client.generate.call_args_list[0]
         prompt_arg = call2_kwargs[1].get("prompt") or call2_kwargs[0][0]
@@ -431,7 +399,6 @@ class TestGlossaryDedup:
         mgr, mock_client = self._make_manager(tmp_path)
         mgr.store = json.loads(json.dumps(self.EXISTING_STORE))
 
-        # Only Call 2 (no Call 1)
         mock_client.generate.return_value = self.DEDUP_RESPONSE
 
         mgr._dedup_entries(
@@ -469,8 +436,8 @@ class TestGlossaryDedup:
             },
         ]
 
-        # Shared alias: 弥生 → {高千穂弥生, 高千穗弥生} — triggers Call 2
-        # No Call 1. LLM merges into the store key, adds variant as alias
+        # Shared alias: 弥生 → {高千穂弥生, 高千穗弥生} triggers dedup.
+        # The LLM merges into the store key and adds the variant as an alias.
         dedup_resp = json.dumps([{
             "key": "高千穂弥生",
             "zh_name": "高千穗弥生",
@@ -484,7 +451,7 @@ class TestGlossaryDedup:
             new_entries, "ch02", "prompt", "response",
         )
 
-        # Only 1 LLM call (Call 2)
+        # Only one LLM call.
         assert mock_client.generate.call_count == 1
 
         # The merged entry should have the old variant as alias
@@ -498,7 +465,7 @@ class TestGlossaryDedup:
         mgr, mock_client = self._make_manager(tmp_path)
         mgr.store = json.loads(json.dumps(self.EXISTING_STORE))
 
-        # Call 1 fails
+        # Dedup call fails.
         mock_client.generate.side_effect = Exception("API error")
 
         entries = list(self.NEW_ENTRIES)
@@ -514,7 +481,7 @@ class TestGlossaryDedup:
 
         extraction_json = json.dumps(self.NEW_ENTRIES)
 
-        # Two generate calls: extraction, then Call 2 dedup (no Call 1)
+        # Two generate calls: extraction, then dedup.
         mock_client.generate.side_effect = [
             extraction_json,
             self.DEDUP_RESPONSE,
@@ -527,7 +494,7 @@ class TestGlossaryDedup:
         assert _has_alias(mgr.store["河見誠一郎"], "班主任")  # kept (owner)
         assert "青田美咲" in mgr.store
         assert not _has_alias(mgr.store["青田美咲"], "班主任")  # removed
-        # Non-shared aliases (俺, あの子) are NOT removed (no Call 1, not shared)
+        # Non-shared aliases (俺, あの子) are not removed.
         assert "島崎蒼" in mgr.store
         assert _has_alias(mgr.store["島崎蒼"], "俺")
         assert "宮崎薰" in mgr.store
@@ -566,48 +533,30 @@ class TestGlossaryDedupState:
         },
     }
 
-    def test_state_save_and_load(self, tmp_path):
-        """Dedup state persists across manager instances."""
+    def test_state_save_and_load_ignores_removed_legacy_keys(self, tmp_path):
+        """Only the active pair cache survives old dedup-state files."""
         mgr, _ = self._make_manager(tmp_path)
-        mgr.dedup_state = {
+        legacy_state = {
             "confirmed_not_dup": [["A", "B"], ["C", "D"]],
             "exclusive_aliases": {"A": ["俺"]},
             "removed_aliases": {"B": ["先生"]},
             "known_pronouns": ["俺", "先生", "あの子"],
+            "checked_aliases": ["俺", "先生"],
         }
-        mgr.save()
+        mgr.dedup_state_path.write_text(
+            json.dumps(legacy_state, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
         mgr2, _ = self._make_manager(tmp_path)
         mgr2.load()
-        assert ["A", "B"] in mgr2.dedup_state["confirmed_not_dup"]
-        assert "俺" in mgr2.dedup_state["exclusive_aliases"]["A"]
-        assert "先生" in mgr2.dedup_state["removed_aliases"]["B"]
-        assert "俺" in mgr2.dedup_state["known_pronouns"]
-
-    @pytest.mark.skip(reason="Call 1 pronoun identification disabled — re-enable if needed")
-    def test_known_pronouns_skip_call1(self, tmp_path):
-        """Call 1 is skipped when all aliases are already checked or exclusive."""
-        mgr, mock_client = self._make_manager(tmp_path)
-        mgr.store = json.loads(json.dumps(self.STORE_CH1))
-        # Pre-populate: all aliases checked
-        mgr.dedup_state["known_pronouns"] = ["俺", "班主任"]
-        mgr.dedup_state["checked_aliases"] = ["俺", "班主任", "河見", "島崎"]
-        mgr.dedup_state["exclusive_aliases"] = {"河見誠一郎": ["河見"], "島崎蒼": ["島崎"]}
-
-        # Entries with only known aliases
-        entries = [
-            {"key": "河見誠一郎", "zh_name": "河见诚一郎", "aliases": ["河見", "班主任"], "description": "same"},
-        ]
-
-        # If Call 1 is skipped and groups are resolved, no generate calls at all
-        # But 班主任 is shared (store has it too) and needs dedup check
-        # However confirmed_not_dup is empty, so Call 2 will run
-        mock_client.generate.return_value = "[]"  # Call 2 returns no modifications
-
-        mgr._dedup_entries(entries, "ch02", "prompt", "response")
-
-        # Only 1 call (Call 2), not 2 (Call 1 was skipped)
-        assert mock_client.generate.call_count == 1
+        assert mgr2.dedup_state == {
+            "confirmed_not_dup": [["A", "B"], ["C", "D"]],
+        }
+        mgr2.save()
+        assert json.loads(mgr2.dedup_state_path.read_text(encoding="utf-8")) == {
+            "confirmed_not_dup": [["A", "B"], ["C", "D"]],
+        }
 
     def test_confirmed_not_dup_skips_group(self, tmp_path):
         """Groups where all pairs are confirmed not-dup are skipped."""
@@ -652,87 +601,17 @@ class TestGlossaryDedupState:
             {"key": "山田太郎", "zh_name": "山田太郎", "aliases": ["山田", "班主任"], "description": "新任教师"},
         ]
 
-        # Only Call 2 (no Call 1): 班主任 shared among 河見, 青田, 山田
+        # 班主任 is shared among 河見, 青田, 山田.
         # 河見-青田 confirmed, but 河見-山田 and 青田-山田 are NOT confirmed → group not skipped
-        mock_client.generate.return_value = "[]"  # Call 2: no modifications
+        mock_client.generate.return_value = "[]"  # No modifications.
 
         mgr._dedup_entries(entries, "ch04", "prompt", "response")
 
-        # 1 call: Call 2 only (no Call 1)
+        # One dedup call.
         assert mock_client.generate.call_count == 1
 
-    @pytest.mark.skip(reason="Call 1 pronoun identification disabled — re-enable if needed")
-    def test_exclusive_invalidated_by_new_claimant(self, tmp_path):
-        """Exclusive whitelist is invalidated when a new entry claims the same alias."""
-        mgr, mock_client = self._make_manager(tmp_path)
-        mgr.store = {
-            "河見誠一郎": {
-                "zh_name": "河见诚一郎", "aliases": ["河見", "班主任"],
-                "description": "男，老师", "updated_by": "ch01", "timestamp": "t", "history": [],
-            },
-        }
-
-        # 班主任 was confirmed exclusive to 河見 in ch02
-        mgr.dedup_state["exclusive_aliases"] = {"河見誠一郎": ["班主任"]}
-        mgr.dedup_state["known_pronouns"] = ["班主任"]
-        mgr.dedup_state["checked_aliases"] = ["班主任", "河見"]
-
-        # Ch05: new character also claims 班主任
-        entries = [
-            {"key": "青田美咲", "zh_name": "青田美咲", "aliases": ["青田", "班主任"], "description": "女"},
-        ]
-
-        # Call 1 for "青田" (new alias), then Call 2
-        pronoun_resp = "[]"  # 青田 is not a pronoun
-        dedup_resp = json.dumps([
-            {"key": "河見誠一郎", "zh_name": "河见诚一郎", "aliases": ["河見"], "description": "男，老师"},
-            {"key": "青田美咲", "zh_name": "青田美咲", "aliases": ["青田"], "description": "女"},
-        ])
-        mock_client.generate.side_effect = [pronoun_resp, dedup_resp]
-
-        mgr._dedup_entries(entries, "ch05", "prompt", "response")
-
-        # Call 1 + Call 2 should have run (exclusive was invalidated)
-        assert mock_client.generate.call_count == 2
-
-        # 班主任 should now be in removed_aliases for both
-        removed = mgr.dedup_state.get("removed_aliases", {})
-        assert "班主任" in removed.get("河見誠一郎", [])
-        assert "班主任" in removed.get("青田美咲", [])
-
-        # And removed from exclusive
-        exclusive = mgr.dedup_state.get("exclusive_aliases", {})
-        assert "班主任" not in exclusive.get("河見誠一郎", [])
-
-    @pytest.mark.skip(reason="Call 1 pronoun identification disabled — re-enable if needed")
-    def test_removed_aliases_blocked_in_store_update(self, tmp_path):
-        """Blacklisted aliases are not re-added during store update."""
-        mgr, mock_client = self._make_manager(tmp_path)
-        mgr.store = {
-            "島崎蒼": {
-                "zh_name": "岛崎苍", "aliases": ["島崎"],
-                "description": "男主角", "updated_by": "ch02", "timestamp": "t", "history": [],
-            },
-        }
-
-        # 俺 was removed from 島崎蒼 in ch02
-        mgr.dedup_state["removed_aliases"] = {"島崎蒼": ["俺"]}
-
-        # Extraction returns 島崎蒼 with 俺 again (LLM doesn't know about blacklist)
-        entries = [{"key": "島崎蒼", "zh_name": "岛崎苍", "aliases": ["島崎", "俺", "蒼"], "description": "男主角"}]
-        mock_client.generate.return_value = json.dumps(entries)
-        mgr._dedup_entries = lambda entries, *args: entries  # skip dedup
-
-        mgr.extract_and_update("source", "translated", "ch03")
-
-        # 俺 should NOT be in store (blacklisted)
-        assert not _has_alias(mgr.store["島崎蒼"], "俺")
-        # 蒼 and 島崎 should be there
-        assert _has_alias(mgr.store["島崎蒼"], "蒼")
-        assert _has_alias(mgr.store["島崎蒼"], "島崎")
-
     def test_state_inferred_from_empty_result(self, tmp_path):
-        """Empty Call 2 result means all entries in group confirmed not-dup."""
+        """An empty dedup result confirms all entries in the group are distinct."""
         mgr, mock_client = self._make_manager(tmp_path)
         mgr.store = json.loads(json.dumps(self.STORE_CH1))
         mgr.store["青田美咲"] = {
@@ -746,9 +625,9 @@ class TestGlossaryDedupState:
             {"key": "島崎蒼", "zh_name": "岛崎苍", "aliases": ["島崎", "俺"], "description": "same"},
         ]
 
-        # 班主任 is shared between 河見 and 青田 → Call 2 fires
+        # 班主任 is shared between 河見 and 青田, so dedup runs.
         # 俺 only in 島崎 → not shared → no dedup
-        # Call 2: no modifications (empty array)
+        # No modifications (empty array).
         mock_client.generate.return_value = "[]"
 
         mgr._dedup_entries(entries, "ch02", "prompt", "response")
@@ -756,10 +635,6 @@ class TestGlossaryDedupState:
         # 河見 and 青田 should be confirmed not-dup (shared 班主任 group, empty result)
         confirmed = mgr.dedup_state.get("confirmed_not_dup", [])
         assert ["河見誠一郎", "青田美咲"] in confirmed or ["青田美咲", "河見誠一郎"] in confirmed
-
-        # exclusive_aliases not inferred (disabled) — should be empty
-        exclusive = mgr.dedup_state.get("exclusive_aliases", {})
-        assert exclusive == {}
 
     def test_catastrophic_retry(self, tmp_path):
         """Catastrophic failure triggers retry with error context."""
@@ -817,7 +692,7 @@ class TestGlossaryDedupState:
             {"key": "小花衣", "zh_name": "小花衣", "aliases": ["先生"], "description": "另一个老师"},
         ]
         ch2_extract = json.dumps(ch2_entries)
-        # Call 2: 先生 shared between 河見 and 小花衣, LLM removes from 小花衣 (not the primary)
+        # 先生 is shared; the LLM removes it from 小花衣 (not the primary).
         ch2_dedup = json.dumps([
             {"key": "小花衣", "zh_name": "小花衣", "aliases": [], "description": "另一个老师"},
         ])
@@ -825,7 +700,7 @@ class TestGlossaryDedupState:
         mock_client.generate.side_effect = [ch2_extract, ch2_dedup]
         mgr.extract_and_update("source2", "translated2", "ch02")
 
-        # 2 calls: extraction + Call 2
+        # Two calls: extraction and dedup.
         assert mock_client.generate.call_count == 2
         # 河見 and 小花衣 confirmed not-dup
         confirmed = mgr.dedup_state.get("confirmed_not_dup", [])
@@ -849,7 +724,7 @@ class TestGlossaryDedupState:
         # Only 1 generate call (extraction only, dedup skipped)
         assert mock_client.generate.call_count == 1
 
-        # 先生 still in store for 河見 (kept from ch2, no removed_aliases blacklist)
+        # 先生 remains in the store for 河見.
         assert _has_alias(mgr.store.get("河見誠一郎", {}), "先生")
         # 俺 still in store for 島崎
         assert _has_alias(mgr.store.get("島崎蒼", {}), "俺")
@@ -888,7 +763,7 @@ class TestGlossaryE2E:
         assert "島崎蒼" in mgr.store
         assert _has_alias(mgr.store["島崎蒼"], "俺")  # kept (not shared)
         assert "宮崎薰" in mgr.store
-        assert _has_alias(mgr.store["宮崎薰"], "あの子")  # kept (not shared, no Call 1)
+        assert _has_alias(mgr.store["宮崎薰"], "あの子")  # kept because it is not shared
         assert _has_alias(mgr.store["宮崎薰"], "スミレ")
 
         # prev_chapter set
@@ -910,7 +785,7 @@ class TestGlossaryE2E:
         # recall should match 島崎蒼 (key in source)
         recalled = mgr2.recall(ch2_source)
         assert "岛崎苍" in recalled
-        assert "俺" in recalled  # alias included in recall
+        assert "俺" not in recalled  # source-absent aliases are not recalled
 
         # Ch2 extraction — no shared aliases between entries
         # 俺 only in 島崎, 弥生 only in 高千穂弥生, 委員長 only in 高千穂弥生
@@ -1127,70 +1002,27 @@ class TestVerifierIntegration:
             output_dir=tmp_path,
         )
 
-        # Mock _stream_with_token_cutoff (translation)
-        translator._stream_with_token_cutoff = MagicMock(return_value=translated_text)
+        translator._generate_with_model_config = MagicMock(return_value=translated_text)
 
-        # Mock LLM client for verifier (preamble: translation, tail: A)
+        # Mock verifier: opening translation, aligned tail, closing translation
         mock_llm = MagicMock()
-        mock_llm.generate.side_effect = ["translation", "A"]
+        mock_llm.generate.side_effect = ["translation", "A", "translation"]
         translator._llm_client = mock_llm
 
         from pdf2epub.html_translation.novel_extractor import NovelUnit
         unit = NovelUnit(spine_index=0, file_name="test_ch", text_path=source_path, has_content=True)
 
-        result, _exhausted = translator._run_translation(unit, source_text, "")
+        outcome = translator._run_translation(unit, source_text, "")
 
         # Should complete successfully
-        assert result is not None
-        result_lines = [l for l in result.splitlines() if l.strip()]
+        assert outcome.failed is False
+        result_lines = [l for l in outcome.text.splitlines() if l.strip()]
         assert len(result_lines) == 20
 
-        # Verify: 1 translation call + 2 verifier calls (preamble + tail)
-        assert translator._stream_with_token_cutoff.call_count == 1
-        assert mock_llm.generate.call_count == 2
+        # Verify opening classification, alignment, and closing classification
+        assert translator._generate_with_model_config.call_count == 1
+        assert mock_llm.generate.call_count == 3
 
-    def test_run_translation_with_chunked_fallback(self, tmp_path):
-        """Translation truncated → verifier says continue → switches to chunked mode."""
-        source_lines = [f"日本語の行{i}" for i in range(50)]
-        source_text = "\n".join(source_lines)
-        source_path = tmp_path / "source.txt"
-        source_path.write_text(source_text, encoding="utf-8")
-
-        # Initial translation: only 20 lines
-        chunk1 = "\n".join([f"中文第{i}行" for i in range(20)])
-        # Chunked remainder: 30 lines
-        remainder = "\n".join([f"中文第{i}行" for i in range(20, 50)])
-
-        config = {
-            "title": "test",
-            "credentials": {"providers": {"anthropic": {
-                "type": "anthropic", "api_key": "fake", "base_url": "http://fake",
-            }}},
-            "translation": {"source_language": "Japanese", "target_language": "Chinese",
-                           "models": [{"provider": "anthropic", "model": "test"}]},
-        }
-        translator = NovelTranslator(config=config, book_title="test", output_dir=tmp_path)
-
-        # Initial translation returns partial
-        translator._stream_with_token_cutoff = MagicMock(return_value=chunk1)
-        # Chunked remainder returns rest
-        translator._translate_chunked_remainder = MagicMock(return_value=remainder)
-
-        # Verifier: preamble=translation, tail=A (but 20 vs 50 → continue)
-        mock_llm = MagicMock()
-        mock_llm.generate.side_effect = ["translation", "A"]
-        translator._llm_client = mock_llm
-
-        from pdf2epub.html_translation.novel_extractor import NovelUnit
-        unit = NovelUnit(spine_index=0, file_name="test_ch", text_path=source_path, has_content=True)
-
-        result, _exhausted = translator._run_translation(unit, source_text, "")
-
-        assert result is not None
-        result_lines = [l for l in result.splitlines() if l.strip()]
-        assert len(result_lines) == 50
-        # Chunked mode was called
-        translator._translate_chunked_remainder.assert_called_once()
 
     def test_run_translation_preamble_removed(self, tmp_path):
         """Preamble detected and removed."""
@@ -1211,21 +1043,22 @@ class TestVerifierIntegration:
                            "models": [{"provider": "anthropic", "model": "test"}]},
         }
         translator = NovelTranslator(config=config, book_title="test", output_dir=tmp_path)
-        translator._stream_with_token_cutoff = MagicMock(return_value=translated_text)
+        translator._generate_with_model_config = MagicMock(return_value=translated_text)
 
         # Preamble check: line 1 = meta-comment, line 2 = translation
-        # Tail check: A
+        # Tail alignment: A; closing classification: translation
         mock_llm = MagicMock()
-        mock_llm.generate.side_effect = ["meta-comment", "translation", "A"]
+        mock_llm.generate.side_effect = ["meta-comment", "translation", "A", "translation"]
         translator._llm_client = mock_llm
 
         from pdf2epub.html_translation.novel_extractor import NovelUnit
         unit = NovelUnit(spine_index=0, file_name="test_ch", text_path=source_path, has_content=True)
 
-        result, _exhausted = translator._run_translation(unit, source_text, "")
+        outcome = translator._run_translation(unit, source_text, "")
 
-        assert "以下是翻译" not in result
-        result_lines = [l for l in result.splitlines() if l.strip()]
+        assert outcome.failed is False
+        assert "以下是翻译" not in outcome.text
+        result_lines = [l for l in outcome.text.splitlines() if l.strip()]
         assert len(result_lines) == 10
 
 
@@ -1251,6 +1084,111 @@ class TestNovelUnitV4:
 # ─── CLI Contract ───
 
 class TestCLIContract:
+    def test_unresolved_translation_returns_error_without_building(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        import argparse
+        monkeypatch.chdir(tmp_path)
+        _create_minimal_epub(tmp_path / "test.epub")
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            'title: "test"\ncredentials:\n  providers: {}\n'
+            'translation:\n  models:\n'
+            '    - provider: fake\n      model: fake-model\n',
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.builder.HTMLEpubPipeline.translate_metadata",
+            lambda *args, **kwargs: {"translated_title": "测试", "toc": []},
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.glossary_manager.GlossaryManager.load",
+            lambda self: None,
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.novel_translator.NovelTranslator.translate_all",
+            lambda self, units: {"unresolved": 1},
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.builder.HTMLEpubBuilder.build",
+            lambda self: (_ for _ in ()).throw(
+                AssertionError("unresolved translation must not build")
+            ),
+        )
+
+        from pdf2epub.cli import translate_novel_command
+        args = argparse.Namespace(
+            config=str(config_path),
+            input=str(tmp_path / "test.epub"),
+            source_language="Japanese",
+            target_language="Chinese",
+            resume=False,
+            limit=None,
+            glossary=None,
+            skip_build=False,
+            retranslate=None,
+        )
+
+        assert translate_novel_command(args) == 1
+
+    def test_failed_retranslation_preserves_existing_body(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        import argparse
+        from pdf2epub.html_translation.novel_translator import TranslationOutcome
+
+        monkeypatch.chdir(tmp_path)
+        _create_minimal_epub(tmp_path / "test.epub")
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            'title: "test"\ncredentials:\n  providers: {}\n'
+            'translation:\n  models:\n'
+            '    - provider: fake\n      model: fake-model\n',
+            encoding="utf-8",
+        )
+        translated_dir = tmp_path / "output" / "test" / "translated_novel"
+        translated_dir.mkdir(parents=True)
+        existing = translated_dir / "000_ch1.txt"
+        existing.write_text("既有译文", encoding="utf-8")
+
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.builder.HTMLEpubPipeline.translate_metadata",
+            lambda *args, **kwargs: {"translated_title": "测试", "toc": []},
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.glossary_manager.GlossaryManager.load",
+            lambda self: None,
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.glossary_manager.GlossaryManager.recall",
+            lambda self, source: "",
+        )
+        monkeypatch.setattr(
+            "pdf2epub.html_translation.novel_translator.NovelTranslator.retranslate_unit",
+            lambda *args, **kwargs: TranslationOutcome("拒绝输出", "rejected"),
+        )
+
+        from pdf2epub.cli import translate_novel_command
+        args = argparse.Namespace(
+            config=str(config_path),
+            input=str(tmp_path / "test.epub"),
+            source_language="Japanese",
+            target_language="Chinese",
+            resume=False,
+            limit=None,
+            glossary=None,
+            skip_build=False,
+            retranslate=0,
+        )
+
+        assert translate_novel_command(args) == 1
+        assert existing.read_text(encoding="utf-8") == "既有译文"
+
     def test_missing_input_returns_error(self, tmp_path, monkeypatch):
         import argparse
         monkeypatch.chdir(tmp_path)
@@ -1471,7 +1409,6 @@ class TestUnifiedLLMTrace:
         # Allowed files (relative to pdf2epub/)
         allowed_files = {
             "utils/network_utils.py",           # The traced wrappers themselves
-            "html_translation/novel_translator.py",  # _stream_with_token_cutoff (has own trace)
         }
         # Files completely excluded from scan (OCR, tests, scripts)
         excluded_prefixes = {
@@ -1548,6 +1485,3 @@ class TestUnifiedLLMTrace:
         _write_trace({"test": True})
         # No file should exist
         assert not (tmp_path / "trace.jsonl").exists()
-
-
-

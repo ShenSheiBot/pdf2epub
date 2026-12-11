@@ -519,8 +519,10 @@ def ocr_pdf_chunk_vllm(
             text = _ocr_page()
             markdown_parts.append(text)
         except Exception as e:
-            logger.error(f"OCR failed for page {page_idx + 1} after {max_retries} retries: {e}")
-            markdown_parts.append(f"\n\n[OCR Error on page {page_idx + 1}]\n\n")
+            doc.close()
+            raise RuntimeError(
+                f"OCR failed for page {page_idx + 1} after {max_retries} retries: {e}"
+            ) from e
 
     doc.close()
 

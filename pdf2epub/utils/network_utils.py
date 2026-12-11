@@ -14,6 +14,7 @@ from loguru import logger
 from typing import Optional, Dict, Any, Union, List
 from google.genai.types import (
     GenerateContentConfig,
+    EmbedContentConfig,
     HarmBlockThreshold,
     HarmCategory,
     SafetySetting,
@@ -224,7 +225,10 @@ def is_transient_anthropic_error(exception: Exception) -> bool:
     if '429' in error_str or 'rate' in error_str:
         return True
 
-    if any(code in error_str for code in ['500', '502', '503', '504']):
+    if (
+        'internal server error' in error_str
+        or any(code in error_str for code in ['500', '502', '503', '504'])
+    ):
         return True
 
     if isinstance(exception, (TimeoutError, ConnectionError, httpx.TimeoutException)):
@@ -246,11 +250,21 @@ def is_transient_openai_error(exception: Exception) -> bool:
     if any(term in error_str for term in ['content_policy', 'violation', 'refused']):
         return False
 
+    # Some OpenAI-compatible reasoning endpoints can finish a stream without
+    # emitting visible content. The identical request commonly succeeds on a
+    # clean stream, so treat this as transport/output availability rather than
+    # a semantic translation verdict.
+    if 'empty response' in error_str:
+        return True
+
     # Retry rate limits and server errors
     if '429' in error_str or 'rate' in error_str:
         return True
 
-    if any(code in error_str for code in ['500', '502', '503', '504']):
+    if (
+        'internal server error' in error_str
+        or any(code in error_str for code in ['500', '502', '503', '504'])
+    ):
         return True
 
     if isinstance(exception, (TimeoutError, ConnectionError, httpx.TimeoutException)):
@@ -390,7 +404,7 @@ class GeminiClient:
         logger.info(f"Calling Gemini API for {operation_name}")
 
         if config is None:
-            config = self.get_default_config()
+            config = self.get_default_config(model=model)
 
         _trace_start = _time.monotonic()
         _trace_error = None
@@ -444,7 +458,7 @@ class GeminiClient:
         logger.info(f"Streaming from Gemini API for {operation_name}")
 
         if config is None:
-            config = self.get_default_config()
+            config = self.get_default_config(model=model)
 
         _trace_start = _time.monotonic()
         _trace_error = None
@@ -589,20 +603,30 @@ class GeminiClient:
         }
 
     @staticmethod
-    def get_default_config(temperature: float = 0.1) -> GenerateContentConfig:
+    def get_default_config(
+        temperature: float = 0.1,
+        model: Optional[str] = None,
+    ) -> GenerateContentConfig:
         """Get default generation config."""
+        model_name = (model or "").rsplit("/", 1)[-1].lower()
+        if model_name.startswith("gemini-4"):
+            thinking_config = ThinkingConfig(
+                thinking_level="LOW",
+                include_thoughts=False,
+            )
+        else:
+            thinking_config = ThinkingConfig(
+                thinking_budget=1024,
+                include_thoughts=False,
+            )
+
         return GenerateContentConfig(
             temperature=temperature,
             top_p=0.95,
             top_k=20,
             candidate_count=1,
             max_output_tokens=65536,
-            # Configure thinking for Gemini 3 models (ignored by older models)
-            # Note: Gemini 3 requires thinking mode, cannot disable it
-            thinking_config=ThinkingConfig(
-                thinking_budget=1024,  # Minimal thinking budget
-                include_thoughts=False  # Don't include thought summaries in output
-            ),
+            thinking_config=thinking_config,
             stop_sequences=None,
             safety_settings=[
                 SafetySetting(
@@ -625,7 +649,8 @@ class GeminiClient:
         )
 
 
-    def embed_content(self, texts: List[str], model: str = "gemini-embedding-001") -> List[List[float]]:
+    def embed_content(self, texts: List[str], model: str = "gemini-embedding-001",
+                      task_type: Optional[str] = None) -> List[List[float]]:
         """Embed a list of texts using Gemini embedding model.
 
         Returns list of embedding vectors. Calls are sequential (one per text)
@@ -633,7 +658,10 @@ class GeminiClient:
         """
         results = []
         for text in texts:
-            resp = self.client.models.embed_content(model=model, contents=text)
+            kwargs = {}
+            if task_type is not None:
+                kwargs["config"] = EmbedContentConfig(task_type=task_type)
+            resp = self.client.models.embed_content(model=model, contents=text, **kwargs)
             results.append(resp.embeddings[0].values)
         return results
 
@@ -641,13 +669,27 @@ class GeminiClient:
 class AnthropicClient:
     """Wrapper for Anthropic API with smart retry logic."""
     
-    def __init__(self, api_key: str, base_url: Optional[str] = None, num_retries: int = 3, max_backoff_seconds: int = 30):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: Optional[str] = None,
+        num_retries: int = 3,
+        max_backoff_seconds: int = 30,
+        request_timeout_seconds: float = 300,
+    ):
         """Initialize Anthropic client."""
         import anthropic
         if base_url:
-            self.client = anthropic.Anthropic(api_key=api_key, base_url=base_url)
+            self.client = anthropic.Anthropic(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=request_timeout_seconds,
+            )
         else:
-            self.client = anthropic.Anthropic(api_key=api_key)
+            self.client = anthropic.Anthropic(
+                api_key=api_key,
+                timeout=request_timeout_seconds,
+            )
         self.num_retries = num_retries
         self.max_backoff_seconds = max_backoff_seconds
         # Initialize tokenizer for accurate token counting
@@ -669,6 +711,9 @@ class AnthropicClient:
         operation_name: str = "Anthropic API call",
         json_mode: bool = False,
         enable_cache: bool = False,
+        cache_last_assistant: bool = False,
+        soft_output_token_limit: Optional[int] = None,
+        return_partial_on_hallucination: bool = False,
         streaming_repetition_max_period: int = 100,
     ) -> str:
         """Generate content with automatic retry for transient errors.
@@ -689,7 +734,11 @@ class AnthropicClient:
             # It's a conversation history with roles
             # Extract system messages (Anthropic requires top-level system param)
             system_msgs = [m for m in prompt if m.get("role") == "system"]
-            messages = [m for m in prompt if m.get("role") != "system"]
+            messages = [
+                {"role": m["role"], "content": m.get("content", "")}
+                for m in prompt
+                if m.get("role") != "system"
+            ]
             if system_msgs:
                 system_text = "\n\n".join(m.get("content", "") for m in system_msgs)
         else:
@@ -714,6 +763,18 @@ class AnthropicClient:
                     content = msg.get("content", "")
                     if isinstance(content, str) and len(content) > 100:
                         msg["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
+                    break
+            if cache_last_assistant:
+                for msg in reversed(messages):
+                    if msg.get("role") != "assistant":
+                        continue
+                    content = msg.get("content", "")
+                    if isinstance(content, str) and content:
+                        msg["content"] = [{
+                            "type": "text",
+                            "text": content,
+                            "cache_control": {"type": "ephemeral"},
+                        }]
                     break
 
         # Build request kwargs
@@ -750,6 +811,7 @@ class AnthropicClient:
             self._last_stream_events = []
 
             halted_early = False
+            soft_limit_reached = False
             for event in stream:
                 if event.type in ("message_start", "message_delta"):
                     self._last_stream_events.append(event)
@@ -773,14 +835,30 @@ class AnthropicClient:
                                 last_nl = response_text.rfind('\n')
                                 if last_nl > 0:
                                     response_text = response_text[:last_nl]
+                                if return_partial_on_hallucination:
+                                    stream.close()
+                                    break
                                 break
+
+                        if (
+                            soft_output_token_limit
+                            and "\n" in event.delta.text
+                            and len(self.tokenizer.encode(response_text))
+                            >= soft_output_token_limit
+                        ):
+                            last_nl = response_text.rfind("\n")
+                            if last_nl > 0:
+                                response_text = response_text[:last_nl]
+                            soft_limit_reached = True
+                            stream.close()
+                            break
 
                         current_tokens = len(self.tokenizer.encode(response_text))
                         if current_tokens - last_log_length >= 500:
                             logger.debug(f"Streaming {operation_name}: {current_tokens} tokens")
                             last_log_length = current_tokens
 
-            if halted_early:
+            if halted_early and not return_partial_on_hallucination:
                 finish_reason = "HALLUCINATION_HALT"
                 logger.warning(
                     f"Stream halted early (hallucination) for {operation_name}: "
@@ -789,6 +867,10 @@ class AnthropicClient:
                 raise StreamingHallucinationError(
                     f"Streaming hallucination for {operation_name}: {halt_reason}"
                 )
+            if halted_early:
+                finish_reason = "HALLUCINATION_HALT_PARTIAL"
+            elif soft_limit_reached:
+                finish_reason = "SOFT_OUTPUT_LIMIT"
 
             if not response_text:
                 raise ValueError(f"Empty response from Anthropic for {operation_name}")
@@ -917,6 +999,8 @@ class OpenAIClient:
         json_mode: bool = False,
         extra_body: Optional[Dict] = None,
         messages: Optional[List[Dict]] = None,
+        soft_output_token_limit: Optional[int] = None,
+        return_partial_on_hallucination: bool = False,
     ) -> str:
         """Generate content with automatic retry for transient errors.
 
@@ -961,12 +1045,47 @@ class OpenAIClient:
             # Aggregate streamed response
             chunk_count = 0
             last_log_tokens = 0
+            halted_early = False
+            soft_limit_reached = False
             for chunk in stream:
                 if not chunk.choices:
                     continue
                 if chunk.choices[0].delta.content:
                     response_text += chunk.choices[0].delta.content
                     chunk_count += 1
+
+                    if (
+                        return_partial_on_hallucination
+                        and chunk_count % 20 == 0
+                    ):
+                        halt_reason = _detect_streaming_hallucination(
+                            response_text,
+                            max_period=100,
+                        )
+                        if halt_reason:
+                            logger.warning(
+                                f"Hallucination detected for {operation_name}: "
+                                f"{halt_reason}. Returning the complete-line prefix."
+                            )
+                            halted_early = True
+                            last_nl = response_text.rfind("\n")
+                            if last_nl > 0:
+                                response_text = response_text[:last_nl]
+                            stream.close()
+                            break
+
+                    if (
+                        soft_output_token_limit
+                        and "\n" in chunk.choices[0].delta.content
+                        and len(self.tokenizer.encode(response_text))
+                        >= soft_output_token_limit
+                    ):
+                        last_nl = response_text.rfind("\n")
+                        if last_nl > 0:
+                            response_text = response_text[:last_nl]
+                        soft_limit_reached = True
+                        stream.close()
+                        break
 
                     # Log progress periodically - every 500 tokens
                     current_tokens = len(self.tokenizer.encode(response_text))
@@ -976,6 +1095,11 @@ class OpenAIClient:
 
                 if chunk.choices[0].finish_reason:
                     finish_reason = chunk.choices[0].finish_reason
+
+            if halted_early:
+                finish_reason = "HALLUCINATION_HALT_PARTIAL"
+            elif soft_limit_reached:
+                finish_reason = "SOFT_OUTPUT_LIMIT"
 
             if not response_text:
                 raise ValueError(f"Empty response from OpenAI for {operation_name}")

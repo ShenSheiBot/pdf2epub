@@ -1,6 +1,6 @@
 # pdf2epub
 
-将外语的学术书籍或者纵排日语书籍的扫描件转换成epub格式，保留完备的目录、注音、脚注、插图、表格（公式待支持）等信息，具备完备的链接跳转功能，使其尽可能接近出版社原epub的排版。
+将外语的学术书籍或者纵排日语书籍的扫描件转换成epub格式，保留完备的目录、注音、脚注、插图、表格、公式等信息，具备完备的链接跳转功能，使其尽可能接近出版社原epub的排版。
 
 ## 技术优势
 经测试，本项目效果远强于各大商业软件的直接转换效果，同时因为其基于OCR的特性，不会因出版社更新DRM机制而失效。
@@ -11,7 +11,7 @@
 转换后：https://raw.githubusercontent.com/ShenSheiBot/pdf2epub/refs/heads/main/example.epub
 
 ## 局限性
-因为其复杂性和对多模态LLM的依赖，转换速度较慢并有小概率可能会因为LLM的审核原因失败。第一步的目录分解和术语表提取强制需求 gemini 的大 context。剩余步骤建议尽量避免 gemini（审核最严格）。
+因为其复杂性和对多模态LLM的依赖，转换速度较慢并有小概率可能会因为LLM的审核原因失败。普通 `refine` 默认使用 Gemini 的大 context 读取整本 PDF，也可以配置 OpenAI Responses PDF 传输，或改用 `refine --workspace-agent`。其余步骤建议尽量避免 gemini（审核最严格）。
 
 对于纵排日语，需要扫描文件的质量较高且为*白底*。（并非白底会导致插图识别错误）
 
@@ -26,6 +26,8 @@
 1. **ocr-pages**：逐页进行 OCR，保存 Markdown、HTML 和可审计的原始版式信息
 2. **refine**：智能分析 TOC 结构，验证章节边界，生成精确的 toc_tree.json（支持无限层级嵌套）
 3. **polish**：使用 LLM 建立正确的链接跳转，消除 OCR 错误、页眉页脚等
+
+   也可以用 `refine --workspace-agent` 一步完成第 2、3 步，详见下文“一个工作区 agent 完成结构整理和润色”。
 4. **translate**：（可选）使用 LLM 翻译成目标语言
 5. **build-epub**：基于 toc_tree.json 生成 EPUB
 
@@ -132,6 +134,10 @@ LLM。只有候选译文无法编译时才调用 whole-mode repair agent；修�
 - Anthropic 识别效果较差，虽然审核宽松，更不推荐
 - VLLM 整体识别速度缓慢且费用较高，胜在输出文本连贯，但仍不能完全摆脱后处理需求，故整体仅作为备用方案
 
+#### 5. **Mistral OCR** (`mistral` / `vertex`)
+- `mistral` 调用 Mistral 官方 API 的 `mistral-ocr-latest`，需要 Mistral API key
+- `vertex` 通过 Vertex AI 调用 `mistral-ocr-2505`，需要 Google Cloud 项目
+
 ## 安装
 
 ### 依赖要求
@@ -145,7 +151,7 @@ LLM。只有候选译文无法编译时才调用 whole-mode repair agent；修�
 
 1. 克隆仓库
 ```bash
-git clone https://github.com/yourusername/pdf2epub.git
+git clone https://github.com/ShenSheiBot/pdf2epub.git
 cd pdf2epub
 ```
 
@@ -192,7 +198,7 @@ credentials:
       base_url: https://your-responses-compatible-endpoint.example/v1
 
 ocr:
-  backend: chandra  # chandra / azure / vision / vllm
+  backend: chandra  # chandra / azure / vision / vllm / mistral / vertex
 
 translation:
   source_language: Japanese
@@ -311,7 +317,7 @@ uv run pdf2epub polish --workspace-agent --content-type academic --resume
 ```bash
 uv run pdf2epub build-epub
 ```
-最终 EPUB 文件保存在 `output/{book_title}/output.epub`
+最终 EPUB 文件保存在 `output/{book_title}/{book_title}.epub`（文件名中的非法字符会被替换）
 
 如需从翻译后的内容生成：
 ```bash
@@ -432,7 +438,7 @@ uv run pdf2epub build-epub
 
 #### 审核问题
 - 配置多个模型提供商
-- Gemini 被阻止时会自动切换到 Anthropic
+- 被审核拦截时按 `translation.models` 的顺序切换到下一个 provider
 
 #### 内存不足
 - 减少 `max_workers`
@@ -448,15 +454,19 @@ output/
     ├── toc_tree.json          # TOC结构（支持无限层级）
     ├── pages/                 # 页级OCR结果
     │   ├── page_001.md
-    │   ├── page_002.md
+    │   ├── page_001.html      # Chandra：保留 bbox/label 的 HTML
+    │   ├── page_001.raw.html  # Chandra：模型原始输出
+    │   ├── page_001.ocr.json  # Chandra：有序版面块与图片信息
     │   └── ...
     ├── ocr_markdown/          # 聚合后的章节内容
     │   ├── chapter_1.md
     │   ├── chapter_1.1.md     # 支持层级嵌套
     │   └── ...
     ├── polished_markdown/     # 润色后内容
-    │   ├── chapter_1.md
-    │   └── ...
+    │   ├── raw/               # 模型原始输出
+    │   ├── validated/         # 通过验证、供翻译和构建使用的章节
+    │   └── processing_tracker.json
+    ├── workspace_prepare/     # refine --workspace-agent 的会话、工作目录和用量
     ├── images/                # 提取的插图
     │   ├── ch001_p010_illustration.png
     │   └── ...
@@ -467,9 +477,8 @@ output/
     ├── translation_reference.txt  # 人类可读的翻译参考
     ├── pages/ocr_progress.json           # 页级OCR进度
     ├── ocr_markdown/tree_progress.json   # refine进度
-    ├── polished_markdown/processing_tracker.json   # 润色进度
     ├── translated/processing_tracker.json          # 翻译进度
-    └── output.epub            # 最终 EPUB
+    └── {book_title}.epub      # 最终 EPUB
 ```
 
 

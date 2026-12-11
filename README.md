@@ -11,7 +11,7 @@
 转换后：https://raw.githubusercontent.com/ShenSheiBot/pdf2epub/refs/heads/main/example.epub
 
 ## 局限性
-因为其复杂性和对多模态LLM的依赖，转换速度较慢并有小概率可能会因为LLM的审核原因失败。普通 `refine` 默认使用 Gemini 的大 context 读取整本 PDF，也可以配置 OpenAI Responses PDF 传输，或改用 `refine --workspace-agent`。其余步骤建议尽量避免 gemini（审核最严格）。
+转换依赖 LLM，速度较慢，个别内容可能被模型审核拦截；在配置中列出多个模型即可按顺序回退。
 
 对于纵排日语，需要扫描文件的质量较高且为*白底*。（并非白底会导致插图识别错误）
 
@@ -70,9 +70,9 @@ uv run pdf2epub build-novel-epub -c config.yaml
 
 优势：
 - 跨章术语一致性（GlossaryManager 自动维护）
-- Sonnet 退化防护（streaming guard + chunked fallback）
+- 退化防护（streaming guard + chunked fallback）
 - Embedding-based 对齐验证（无安全过滤限制）
-- DeepSeek 作为 fallback（R18 内容无审核）
+- 多模型按顺序 fallback，应对审核拦截
 - 支持 `--resume`、`--retranslate <chapter>`、`--limit N`
 
 ### arXiv / LaTeX 翻译工作流
@@ -102,11 +102,9 @@ LLM。只有候选译文无法编译时才调用 whole-mode repair agent；修�
 
 需要本机安装包含 XeLaTeX、`latexmk`、`ctex` 和 Fandol 字体的 TeX Live。
 
-## 推荐LLM：
+## 模型
 
-- refine / entity extraction：gemini-2.5-pro
-- polish / translate：claude-sonnet-4-6 或 deepseek-chat
-- translate-novel：claude-sonnet-4-6（主）+ deepseek-chat（fallback）
+各步骤使用的模型都在 `config.yaml` 中指定，任何能力足够的当代模型均可。
 
 ## 日语OCR架构
 
@@ -130,9 +128,7 @@ LLM。只有候选译文无法编译时才调用 whole-mode repair agent；修�
 - 需要Google Cloud账户和服务账户密钥
 
 #### 4. **通用 Vision Language Models** (`vllm`)
-- Gemini 识别效果较佳，但经常“自由发挥”，添加不存在的振假名，且审核严格，不推荐
-- Anthropic 识别效果较差，虽然审核宽松，更不推荐
-- VLLM 整体识别速度缓慢且费用较高，胜在输出文本连贯，但仍不能完全摆脱后处理需求，故整体仅作为备用方案
+- 直接用通用多模态模型逐页识别，速度慢、费用高，仅作为备用方案
 
 #### 5. **Mistral OCR** (`mistral` / `vertex`)
 - `mistral` 调用 Mistral 官方 API 的 `mistral-ocr-latest`，需要 Mistral API key
